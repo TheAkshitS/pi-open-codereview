@@ -6,21 +6,21 @@ description: Run Open Code Review (ocr) independently of the author — review d
 # Open Code Review (ocr)
 
 This skill drives the pi extension `pi-open-codereview`, which wraps the
-`ocr` CLI from `@alibaba-group/open-code-review`.
+`ocr` CLI from `@alibaba-group/open-code-review` — docs: <https://open-codereview.ai/>.
 
 ## Pick the right tool
 
-| User asks for | Use |
-| --- | --- |
-| Review my changes / this branch / this commit | `ocr_review` |
-| Review using *this* model, no OCR API key | `ocr_delegate` |
-| Scan whole files / the whole repo | `ocr_scan` |
-| Fix the findings automatically | `ocr_fix` |
-| Fix, re-review, verify until clean | `ocr_loop` |
-| Which rules apply to these files? | `ocr_rules` |
-| Change provider/model/endpoint | `ocr_config` |
-| Browse past review sessions | `ocr_viewer` |
-| Review a GitHub PR / GitLab MR | `ocr_pr` |
+| User asks for                                 | Use            |
+| --------------------------------------------- | -------------- |
+| Review my changes / this branch / this commit | `ocr_review`   |
+| Review using _this_ model, no OCR API key     | `ocr_delegate` |
+| Scan whole files / the whole repo             | `ocr_scan`     |
+| Fix the findings automatically                | `ocr_fix`      |
+| Fix, re-review, verify until clean            | `ocr_loop`     |
+| Which rules apply to these files?             | `ocr_rules`    |
+| Change provider/model/endpoint                | `ocr_config`   |
+| Browse past review sessions                   | `ocr_viewer`   |
+| Review a GitHub PR / GitLab MR                | `ocr_pr`       |
 
 Prefer the tools over guessing. Use `preview: true` when you only need to know
 what would be reviewed (no LLM call, no cost).

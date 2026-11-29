@@ -11,9 +11,14 @@ Initial release.
   `/ocr-viewer`, `/ocr-pr`.
 - Safe structured argument construction, JSON capture via `--output`, session
   id extraction for `--resume`, missing-binary and git-version guardrails.
+- Live progress from ocr's stderr (`--progress off|phases|detail`) through a
+  streaming exec path that still captures the complete result.
 - Delegation mode using ocr's deterministic preview/rule/diff pipeline.
 - High-confidence auto-fix with ambiguity guards and a verified fix loop.
 - In-pi config inspection (redacted), rule resolution and scaffolding.
-- Detached `ocr viewer` launch with URL/PID/log reporting.
+- Detached `ocr viewer` launch with URL/PID/log reporting; launches are tracked
+  per address, a repeat call reuses the running viewer, `action: "stop"`
+  (`/ocr-viewer --stop`) ends it, and quitting pi stops the viewers the session
+  started.
 - GitHub PR / GitLab MR review with explicitly confirmed posting.
 - Bundled `open-code-review` skill.

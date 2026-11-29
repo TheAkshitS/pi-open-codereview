@@ -1,6 +1,8 @@
 # pi-open-codereview
 
-Open Code Review (ocr) inside [pi](https://pi.dev): independent, multi-agent
+<img align="right" width="112" height="112" src="assets/icon.svg" alt="pi-open-codereview icon">
+
+[Open Code Review](https://open-codereview.ai/) (ocr) inside [pi](https://pi.dev): independent, multi-agent
 review of your changes, whole-file scans, delegation to pi's own model, safe
 auto-fixes, a fix-and-re-review loop, in-pi config/rule inspection, the session
 viewer, and GitHub PR / GitLab MR review.
@@ -18,26 +20,29 @@ viewer, and GitHub PR / GitLab MR review.
 
 ## Requirements
 
-| Tool | Version | Notes |
-| --- | --- | --- |
-| pi | `@earendil-works/pi-coding-agent` >= 1.7.0 | peer dependency |
-| `ocr` | >= 1.14 | `npm i -g @alibaba-group/open-code-review` |
-| git | >= 2.41 | checked on every workflow that reads history |
-| `gh` / `glab` | optional | only for `/ocr-pr` |
+| Tool          | Version                 | Notes                                        |
+| ------------- | ----------------------- | -------------------------------------------- |
+| node          | >= 26.13.1 (latest LTS) | pinned in `.node-version`                    |
+| `ocr`         | >= 1.14                 | `npm i -g @alibaba-group/open-code-review`   |
+| git           | >= 2.41                 | checked on every workflow that reads history |
+| `gh` / `glab` | optional                | only for `/ocr-pr`                           |
 
-`OCR_BIN` overrides the binary name/path (default `ocr`).
+`OCR_BIN` overrides the binary name/path (default `ocr`). `ocr` itself is documented at <https://open-codereview.ai/>.
 
 ## Install
 
 ```bash
-# from this repository
-pi install /Users/z/Desktop/GH/pi-open-codereview
+# from GitHub
+pi install git:github.com/TheAkshitS/pi-open-codereview
 
-# once published
+# from a local checkout
+pi install ./pi-open-codereview
+
+# once published to npm
 pi install npm:pi-open-codereview
 
 # quick, no-install trial
-pi -e /Users/z/Desktop/GH/pi-open-codereview/src/index.ts
+pi -e ./pi-open-codereview/src/index.ts
 ```
 
 pi reads the `pi.extensions` / `pi.skills` manifest in `package.json`; the
@@ -45,18 +50,18 @@ bundled skill is available as `/skill:open-code-review`.
 
 ## Commands
 
-| Command | What it does |
-| --- | --- |
-| `/ocr …` | Unified router: explicit subcommands or natural language. |
-| `/ocr-review` | Review workspace changes, a ref range or one commit. |
-| `/ocr-review-delegate` | ocr discovers files/rules/diff; pi's model reviews. |
-| `/ocr-scan` | Scan whole files (no diff needed). |
-| `/ocr-fix` | Apply high-confidence fixes in the workspace. |
-| `/ocr-loop` | Fix → re-review → verify, up to 5 rounds. |
-| `/ocr-config` | Show/set/unset ocr config and run `ocr llm test`. |
-| `/ocr-rules` | Show effective rules or scaffold `.opencodereview/rule.json`. |
-| `/ocr-viewer` | Start `ocr viewer` and return its URL. |
-| `/ocr-pr` | Review a PR/MR, optionally post line-level comments. |
+| Command                | What it does                                                   |
+| ---------------------- | -------------------------------------------------------------- |
+| `/ocr …`               | Unified router: explicit subcommands or natural language.      |
+| `/ocr-review`          | Review workspace changes, a ref range or one commit.           |
+| `/ocr-review-delegate` | ocr discovers files/rules/diff; pi's model reviews.            |
+| `/ocr-scan`            | Scan whole files (no diff needed).                             |
+| `/ocr-fix`             | Apply high-confidence fixes in the workspace.                  |
+| `/ocr-loop`            | Fix → re-review → verify, up to 5 rounds.                      |
+| `/ocr-config`          | Show/set/unset ocr config and run `ocr llm test`.              |
+| `/ocr-rules`           | Show effective rules or scaffold `.opencodereview/rule.json`.  |
+| `/ocr-viewer`          | Start `ocr viewer` (reusing a running one) and return its URL. |
+| `/ocr-pr`              | Review a PR/MR, optionally post line-level comments.           |
 
 ### `/ocr` routing
 
@@ -73,6 +78,19 @@ bundled skill is available as `/skill:open-code-review`.
 An explicit subcommand is used verbatim; otherwise the request is routed by
 keywords and free text becomes `--background` context. `/ocr <anything else>`
 is treated as a review.
+
+```mermaid
+flowchart TD
+  cmd["/ocr* slash command"] -->|text| infer["args.ts inferSubcommand<br/>explicit subcommand wins, else keywords"]
+  infer --> parse["args.ts parseFlags<br/>typed flags, never a shell string"]
+  tool["ocr_* tool call"] -->|typed params| action
+  parse --> action["actions.ts<br/>one action per command"]
+  action --> mode["modes.ts<br/>review · scan · delegate · fix · loop"]
+  mode --> cli["cli.ts<br/>argv array"]
+  cli --> bin[("ocr binary")]
+  mode --> ui["ui.ts<br/>summary, navigator, fix report"]
+  ui --> turn["pi turn<br/>content + details"]
+```
 
 ### Review examples
 
@@ -136,6 +154,24 @@ shifts do not look like new issues. Each round reports findings, fixes applied,
 resolved and newly introduced findings. After the last applied batch it runs a
 verification review and reports `verified clean` or the regressions.
 
+```mermaid
+flowchart TD
+  start(["round 1 to maxRounds<br/>default 3, hard cap 5"]) --> review["review or scan"]
+  review --> diff["diffFindings against the previous round<br/>fingerprint: path + category + normalised content"]
+  diff --> fix["applyFixes<br/>high confidence, or all with includeLowConfidence"]
+  fix --> decision{"loopDecision"}
+  decision -->|nothing left| clean["stopped: clean"]
+  decision -->|nothing fixable| unfixable["stopped: no fixable findings"]
+  decision -->|round = maxRounds| capped["stopped: max rounds reached"]
+  decision -->|otherwise| start
+  clean --> verify{"did the last round apply a fix?"}
+  unfixable --> verify
+  capped --> verify
+  verify -->|yes| check["verification review"]
+  check --> verdict["verified clean, remaining, or newly introduced"]
+  verify -->|no| report["per-round report"]
+```
+
 ### Config
 
 ```bash
@@ -169,11 +205,15 @@ Precedence: `--rule` → `./.opencodereview/rule.json` →
 /ocr-viewer
 /ocr-viewer --addr localhost:3000
 /ocr-viewer --open always
+/ocr-viewer --stop
 ```
 
 `ocr viewer` is a long-running server, so it is spawned detached (the one place
-we do not use `pi.exec`). The command returns the URL, PID and log path; stop it
-with `kill <pid>`.
+we do not use `pi.exec`). It has no idle timeout of its own, so the launch is
+tracked: a second `/ocr-viewer` for the same address returns the viewer that is
+already running instead of leaking another one, `--stop` ends it, and quitting pi
+stops the viewers this session started. The command returns the URL, PID and log
+path.
 
 ### PR / MR
 
@@ -197,17 +237,17 @@ Limitations).
 
 ## Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `ocr_review` | Review workspace / range / commit; `preview` for a dry run. |
-| `ocr_delegate` | Deterministic context + review packet for pi's model. |
-| `ocr_scan` | Whole-file scan with path scoping. |
-| `ocr_fix` | Apply proposed replacements; report skipped findings. |
-| `ocr_loop` | Fix-and-re-review with verification. |
-| `ocr_viewer` | Start the WebUI and return the URL. |
-| `ocr_config` | Inspect/change config, test connectivity. |
-| `ocr_rules` | Effective rules / scaffold a rule file. |
-| `ocr_pr` | PR/MR review and confirmed posting. |
+| Tool           | Purpose                                                     |
+| -------------- | ----------------------------------------------------------- |
+| `ocr_review`   | Review workspace / range / commit; `preview` for a dry run. |
+| `ocr_delegate` | Deterministic context + review packet for pi's model.       |
+| `ocr_scan`     | Whole-file scan with path scoping.                          |
+| `ocr_fix`      | Apply proposed replacements; report skipped findings.       |
+| `ocr_loop`     | Fix-and-re-review with verification.                        |
+| `ocr_viewer`   | Start or stop the WebUI and return the URL.                 |
+| `ocr_config`   | Inspect/change config, test connectivity.                   |
+| `ocr_rules`    | Effective rules / scaffold a rule file.                     |
+| `ocr_pr`       | PR/MR review and confirmed posting.                         |
 
 All tools return `{ content, details, isError }`; `details` carries structured
 findings, command arrays, session ids and output paths for follow-up turns.
@@ -226,30 +266,32 @@ pi TUI selector grouped by severity/file/line:
 
 Review and fix/loop scope:
 
-| Flag | Meaning |
-| --- | --- |
-| `--from`, `--to` | Ref range; ocr uses the merge-base. |
-| `-c`, `--commit` | Single commit vs its parent. Cannot combine with from/to. |
-| `-b`, `--background` | Business/requirement context. |
-| `-B`, `--background-file` | Context from a file. |
-| `--repo` | Repository root. |
-| `--concurrency` | Parallel subtasks, 1–64. |
-| `--timeout` | ocr run budget in minutes. |
-| `--effort low\|medium\|high` | Review depth (review/loop only). |
-| `--model`, `--provider` | Per-run override. |
-| `--exclude` | Comma-separated gitignore-style excludes. |
-| `--resume <id>` | Resume an interrupted session. |
-| `--rule <file>` | Rule file (highest precedence). |
-| `--output <file>` | Keep the full JSON result. |
-| `--confidence high\|all` | Finding filter; default `high`. |
-| `--all` | Same as `--confidence all`. |
-| `--interactive` | Open the findings navigator. |
-| `--analysis` | Behaviour/impact/maintainer analysis (review). |
-| `--preview` | File list only; no LLM call. |
-| `--max-tokens`, `--max-tokens-budget`, `--max-tools` | Budgets. |
-| `--no-filter` | Disable ocr's file filtering (review). |
+| Flag                                                 | Meaning                                                   |
+| ---------------------------------------------------- | --------------------------------------------------------- |
+| `--from`, `--to`                                     | Ref range; ocr uses the merge-base.                       |
+| `-c`, `--commit`                                     | Single commit vs its parent. Cannot combine with from/to. |
+| `-b`, `--background`                                 | Business/requirement context.                             |
+| `-B`, `--background-file`                            | Context from a file.                                      |
+| `--repo`                                             | Repository root.                                          |
+| `--concurrency`                                      | Parallel subtasks, 1–64.                                  |
+| `--max-git-procs`                                    | Concurrent git subprocesses, 1–256.                       |
+| `--timeout`                                          | ocr run budget in minutes.                                |
+| `--effort low\|medium\|high`                         | Review depth (review/loop only).                          |
+| `--model`, `--provider`                              | Per-run override.                                         |
+| `--exclude`                                          | Comma-separated gitignore-style excludes.                 |
+| `--resume <id>`                                      | Resume an interrupted session.                            |
+| `--rule <file>`                                      | Rule file (highest precedence).                           |
+| `--output <file>`                                    | Keep the full JSON result.                                |
+| `--confidence high\|all`                             | Finding filter; default `high`.                           |
+| `--all`                                              | Same as `--confidence all`.                               |
+| `--interactive`                                      | Open the findings navigator.                              |
+| `--analysis`                                         | Behaviour/impact/maintainer analysis (review).            |
+| `--preview`                                          | File list only; no LLM call.                              |
+| `--max-tokens`, `--max-tokens-budget`, `--max-tools` | Budgets.                                                  |
+| `--no-filter`                                        | Disable ocr's file filtering (review).                    |
+| `--progress off\|phases\|detail`                     | Live progress; `detail` adds tools. Default `phases`.     |
 
-Scan adds `--path`, `--no-plan`, `--no-dedup`, `--no-summary`. Fix adds
+Scan adds `--path`, `--batch none|by-language|by-directory`, `--no-plan`, `--no-dedup`, `--no-summary`. Fix adds
 `--path`, `--scan`, `--dry-run`, `--include-low-confidence`. Loop adds
 `--max-rounds` (1–5, default 3), `--no-stop-on-clean`, `--mode review|scan`.
 
@@ -267,12 +309,15 @@ Scan adds `--path`, `--no-plan`, `--no-dedup`, `--no-summary`. Fix adds
 
 ## Development
 
+Dependencies are installed with pnpm; Vite+ (`vp`) formats, lints, typechecks and tests.
+
 ```bash
-pnpm install
-pnpm typecheck          # tsc --noEmit
-pnpm test               # bun test (unit + real deterministic ocr integration)
-pnpm check:load         # fake-pi load check, prints every tool/command
-pnpm check              # all three
+pnpm install            # install dependencies
+vp run typecheck        # tsc --noEmit
+vp check                # oxfmt + oxlint
+vp check --fix          # auto-fix formatting and lint
+vp test                 # Vitest; unit + real deterministic ocr integration
+vp run check            # typecheck, format, lint and test — the gate
 ```
 
 Tests:
@@ -282,6 +327,8 @@ Tests:
 - `tests/rules.test.ts` — rule merging, scaffolding, config redaction
 - `tests/fix.test.ts` — block location (CRLF/ambiguity), apply/skip/dry-run
 - `tests/loop.test.ts` — fingerprints, resolved/introduced, termination
+- `tests/spawn.test.ts` — stream caps, CRLF stderr lines, exit drain
+- `tests/progress.test.ts` — ANSI stripping, `[ocr]` status parsing, coalescing
 - `tests/errors.test.ts` — missing binary, non-zero exits, output-file handling
 - `tests/load.test.ts` — fake-pi registration and schema surface
 - `tests/tool.test.ts` — tools executed end-to-end with a fake host + real ocr
