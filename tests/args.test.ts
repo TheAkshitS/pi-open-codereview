@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import {
   buildConfigSetArgs,
   buildDelegatePreviewArgs,
@@ -10,6 +10,9 @@ import {
   parseVersion,
   versionAtLeast,
 } from "../src/cli.ts";
+import type { BatchStrategy } from "../src/cli.ts";
+import type { FlagTable } from "../src/args.ts";
+import { inferSubcommand, LOOP_FLAGS, parseFlags, tokenize } from "../src/args.ts";
 import { OcrError } from "../src/types.ts";
 
 describe("buildReviewArgs", () => {
@@ -94,6 +97,13 @@ describe("buildScanArgs", () => {
   it("rejects an empty path entry", () => {
     expect(() => buildScanArgs({ path: "src,,lib" })).toThrow(OcrError);
   });
+
+  it("passes the batch strategy through and rejects unknown ones", () => {
+    const args = buildScanArgs({ batch: "by-language" });
+    expect(args[args.indexOf("--batch") + 1]).toBe("by-language");
+    expect(buildScanArgs({})).not.toContain("--batch");
+    expect(() => buildScanArgs({ batch: "by-size" as BatchStrategy })).toThrow(OcrError);
+  });
 });
 
 describe("delegate args", () => {
@@ -151,9 +161,82 @@ describe("git version gating", () => {
   });
 
   it("compares numerically, not lexically", () => {
-    expect(versionAtLeast({ major: 2, minor: 41, patch: 0 }, { major: 2, minor: 41, patch: 0 })).toBe(true);
-    expect(versionAtLeast({ major: 2, minor: 40, patch: 9 }, { major: 2, minor: 41, patch: 0 })).toBe(false);
-    expect(versionAtLeast({ major: 10, minor: 0, patch: 0 }, { major: 2, minor: 41, patch: 0 })).toBe(true);
-    expect(versionAtLeast({ major: 2, minor: 100, patch: 0 }, { major: 2, minor: 41, patch: 0 })).toBe(true);
+    expect(
+      versionAtLeast({ major: 2, minor: 41, patch: 0 }, { major: 2, minor: 41, patch: 0 }),
+    ).toBe(true);
+    expect(
+      versionAtLeast({ major: 2, minor: 40, patch: 9 }, { major: 2, minor: 41, patch: 0 }),
+    ).toBe(false);
+    expect(
+      versionAtLeast({ major: 10, minor: 0, patch: 0 }, { major: 2, minor: 41, patch: 0 }),
+    ).toBe(true);
+    expect(
+      versionAtLeast({ major: 2, minor: 100, patch: 0 }, { major: 2, minor: 41, patch: 0 }),
+    ).toBe(true);
+  });
+});
+
+const NUMBER_TABLE: FlagTable = {
+  "--concurrency": { key: "concurrency", type: "number" },
+  "--timeout": { key: "timeout", type: "number" },
+  "--repo": { key: "repo", type: "string" },
+};
+
+describe("parseFlags", () => {
+  it("does not swallow the flag that follows a missing value", () => {
+    const parsed = parseFlags(["--timeout", "--repo", "x"], NUMBER_TABLE);
+
+    expect(parsed.errors).toEqual(["Flag --timeout needs a value"]);
+    expect(parsed.flags.repo).toBe("x");
+  });
+
+  it("rejects an empty inline value instead of reading it as 0", () => {
+    const parsed = parseFlags(["--concurrency="], NUMBER_TABLE);
+
+    expect(parsed.errors).toEqual(["Flag --concurrency needs a value"]);
+    expect(parsed.flags.concurrency).toBeUndefined();
+  });
+
+  it("rejects number syntax that is not an integer literal", () => {
+    expect(parseFlags(["--concurrency", "1e3"], NUMBER_TABLE).errors).toEqual([
+      'Flag --concurrency needs an integer; got "1e3"',
+    ]);
+  });
+
+  it("treats a negative integer as a value, not as a flag", () => {
+    expect(parseFlags(["--concurrency", "-1"], NUMBER_TABLE).flags.concurrency).toBe(-1);
+  });
+
+  it("treats everything after -- as a positional", () => {
+    const parsed = parseFlags(["review", "--", "--from", "src/a.ts"], NUMBER_TABLE);
+
+    expect(parsed.positionals).toEqual(["review", "--from", "src/a.ts"]);
+    expect(parsed.errors).toEqual([]);
+  });
+
+  it("keeps the no* prefix in the stored key", () => {
+    expect(parseFlags(["--no-stop-on-clean"], LOOP_FLAGS).flags.noStopOnClean).toBe(true);
+  });
+});
+
+describe("tokenize", () => {
+  it("reports an unterminated quote instead of silently accepting it", () => {
+    const errors: string[] = [];
+
+    expect(tokenize('review --exclude "src/**', errors)).toEqual(["review", "--exclude", "src/**"]);
+    expect(errors).toEqual(['Unterminated " quote in: review --exclude "src/**']);
+  });
+});
+
+describe("inferSubcommand", () => {
+  it("routes on intent rather than on words that appear in review prompts", () => {
+    expect(inferSubcommand("review the model loading code")).toBe("review");
+    expect(inferSubcommand("fix the provider cache")).toBe("fix");
+    expect(inferSubcommand("which rule applies to this diff")).toBe("review");
+  });
+
+  it("recognises a bare PR or MR reference", () => {
+    expect(inferSubcommand("open a pr for this branch")).toBe("pr");
+    expect(inferSubcommand("summarise the merge request")).toBe("pr");
   });
 });

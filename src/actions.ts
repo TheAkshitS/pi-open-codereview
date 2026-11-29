@@ -7,7 +7,6 @@ import {
   buildViewerArgs,
   filterFindings,
   ocrBin,
-  sortFindings,
   type DelegateParams,
   type ReviewParams,
   type ScanParams,
@@ -31,20 +30,16 @@ import {
   runLoopMode,
   scaffoldRuleFile,
   setOcrConfig,
+  stopViewer,
   testLlm,
   unsetOcrConfig,
   viewPr,
   type LoopParams,
   type ModeContext,
+  type ViewerHandle,
 } from "./modes.ts";
-import {
-  formatFixReport,
-  presentFindings,
-  summarizeReview,
-  truncate,
-  type UiHost,
-} from "./ui.ts";
-import { OcrError, type ConfidenceFilter, type Finding, type ParsedPreview, type ReviewSummary } from "./types.ts";
+import { formatFixReport, presentFindings, summarizeReview, truncate, type UiHost } from "./ui.ts";
+import { OcrError, type ConfidenceFilter, type ParsedPreview } from "./types.ts";
 
 export interface ActionResult {
   text: string;
@@ -54,7 +49,6 @@ export interface ActionResult {
 
 export interface ActionContext extends ModeContext {
   ui?: UiHost;
-  signal?: AbortSignal;
 }
 
 function actionError(error: unknown): ActionResult {
@@ -94,7 +88,8 @@ function titleFor(kind: OcrError["kind"]): string {
 function scopeLabel(params: ReviewParams | ScanParams): string {
   if ("path" in params && params.path !== undefined) return `scan ${params.path}`;
   if ("commit" in params && params.commit !== undefined) return `commit ${params.commit}`;
-  if ("from" in params && params.from !== undefined) return `${params.from}...${("to" in params && params.to) || "HEAD"}`;
+  if ("from" in params && params.from !== undefined)
+    return `${params.from}...${("to" in params && params.to) || "HEAD"}`;
   return "workspace";
 }
 
@@ -107,7 +102,9 @@ function previewText(preview: ParsedPreview): string {
     "",
   ];
   for (const file of preview.files.slice(0, 40)) {
-    lines.push(`- \`${file.path}\` (${file.status}, +${String(file.insertions)}/−${String(file.deletions)})`);
+    lines.push(
+      `- \`${file.path}\` (${file.status}, +${String(file.insertions)}/−${String(file.deletions)})`,
+    );
   }
   if (preview.files.length > 40) lines.push(`- …and ${String(preview.files.length - 40)} more`);
   return lines.join("\n");
@@ -140,7 +137,6 @@ export async function reviewAction(
     if (mctx.ui !== undefined && params.interactive === true && outcome.findings.length > 0) {
       await presentFindings(mctx.ui, outcome.findings, {
         cwd: mctx.cwd,
-        confidence,
         title: "OCR review findings",
       });
       text += "\n\n_Interactive navigator closed._";
@@ -191,7 +187,6 @@ export async function scanAction(
     if (mctx.ui !== undefined && params.interactive === true && outcome.findings.length > 0) {
       await presentFindings(mctx.ui, outcome.findings, {
         cwd: mctx.cwd,
-        confidence,
         title: "OCR scan findings",
       });
       text += "\n\n_Interactive navigator closed._";
@@ -205,6 +200,7 @@ export async function scanAction(
         command: outcome.command,
         status: outcome.parsed.status,
         outputFile: outcome.outputFile,
+        elapsedMs: outcome.elapsedMs,
       },
       isError: outcome.failed,
     };
@@ -248,15 +244,27 @@ export interface FixActionParams extends ReviewActionParams {
   dryRun?: boolean;
 }
 
-export async function fixAction(mctx: ActionContext, params: FixActionParams): Promise<ActionResult> {
+export async function fixAction(
+  mctx: ActionContext,
+  params: FixActionParams,
+): Promise<ActionResult> {
   try {
+    // `preview` belongs to review/scan; forwarding it here would parse a preview
+    // payload as findings and silently fix nothing.
+    if (params.preview === true) {
+      return actionError(
+        new OcrError(
+          "input",
+          "Fix does not support --preview: use --dry-run to see the proposed edits without writing.",
+        ),
+      );
+    }
     const scanParams: ScanParams = {
       ...(params.path !== undefined ? { path: params.path } : {}),
       ...(params.repo !== undefined ? { repo: params.repo } : {}),
       ...(params.exclude !== undefined ? { exclude: params.exclude } : {}),
       ...(params.rule !== undefined ? { rule: params.rule } : {}),
       ...(params.output !== undefined ? { output: params.output } : {}),
-      ...(params.preview === true ? { preview: true } : {}),
     };
     const outcome =
       params.scan === true || (params.path !== undefined && params.path.length > 0)
@@ -269,7 +277,9 @@ export async function fixAction(mctx: ActionContext, params: FixActionParams): P
       dryRun: params.dryRun === true,
     });
     const fixable = filterFindings(
-      outcome.allFindings.filter((f) => f.suggestionCode !== undefined && f.existingCode !== undefined),
+      outcome.allFindings.filter(
+        (f) => f.suggestionCode !== undefined && f.existingCode !== undefined,
+      ),
       confidence,
     );
     let text = summarizeReview(outcome, {
@@ -279,7 +289,7 @@ export async function fixAction(mctx: ActionContext, params: FixActionParams): P
     });
     text += `\n\n${formatFixReport(report, params.dryRun === true ? "Fix plan (dry run)" : "Fix results")}`;
     if (mctx.ui !== undefined && params.interactive === true && outcome.findings.length > 0) {
-      await presentFindings(mctx.ui, outcome.findings, { cwd: mctx.cwd, confidence });
+      await presentFindings(mctx.ui, outcome.findings, { cwd: mctx.cwd });
       text += "\n\n_Interactive navigator closed._";
     }
     return {
@@ -308,8 +318,19 @@ export interface LoopActionParams extends ReviewActionParams {
   includeLowConfidence?: boolean;
 }
 
-export async function loopAction(mctx: ActionContext, params: LoopActionParams): Promise<ActionResult> {
+export async function loopAction(
+  mctx: ActionContext,
+  params: LoopActionParams,
+): Promise<ActionResult> {
   try {
+    if (params.preview === true) {
+      return actionError(
+        new OcrError(
+          "input",
+          "Loop applies fixes, so it has no preview: run `review --preview` first, or use --max-rounds.",
+        ),
+      );
+    }
     const { from, to, commit, ...rest } = params;
     const review: ReviewParams = {
       ...(from !== undefined ? { from } : {}),
@@ -360,12 +381,13 @@ export async function loopAction(mctx: ActionContext, params: LoopActionParams):
           `- **${finding.severity}** \`${finding.path}:${String(finding.startLine)}\` — ${truncate(finding.content, 140)}`,
         );
       }
-      if (result.findings.length > 10) lines.push(`- …and ${String(result.findings.length - 10)} more`);
+      if (result.findings.length > 10)
+        lines.push(`- …and ${String(result.findings.length - 10)} more`);
     } else {
       lines.push("### No remaining findings ✅");
     }
     if (mctx.ui !== undefined && params.interactive === true && result.findings.length > 0) {
-      await presentFindings(mctx.ui, result.findings, { cwd: mctx.cwd, confidence });
+      await presentFindings(mctx.ui, result.findings, { cwd: mctx.cwd });
     }
     return {
       text: lines.join("\n"),
@@ -383,8 +405,19 @@ export async function loopAction(mctx: ActionContext, params: LoopActionParams):
 }
 
 export interface ViewerActionParams {
+  action?: "start" | "stop";
   addr?: string;
   open?: "auto" | "always" | "never";
+}
+
+function viewerAdvice(handle: ViewerHandle): string {
+  if (handle.url === undefined) {
+    return "The viewer may need a moment; the log above has the latest output.";
+  }
+  const stop = 'Stop it with `action: "stop"` when done.';
+  return handle.reused
+    ? `An earlier call started this viewer and it is still serving. ${stop}`
+    : `Open the URL in a browser. ${stop}`;
 }
 
 export async function viewerAction(
@@ -392,12 +425,26 @@ export async function viewerAction(
   params: ViewerActionParams,
 ): Promise<ActionResult> {
   try {
+    if (params.action === "stop") {
+      const stopped = await stopViewer(params.addr !== undefined ? { addr: params.addr } : {});
+      mctx.ui?.notify(stopped.message, stopped.stopped ? "info" : "warning");
+      return {
+        text: [
+          stopped.stopped ? "## OCR viewer stopped" : "## No running OCR viewer to stop",
+          "",
+          stopped.message,
+        ].join("\n"),
+        details: { stopped: stopped.stopped, pid: stopped.pid, url: stopped.url },
+        isError: false,
+      };
+    }
     const handle = await launchViewer({
       cwd: mctx.cwd,
       ...(params.addr !== undefined ? { addr: params.addr } : {}),
       ...(params.open !== undefined ? { open: params.open } : {}),
     });
     if (handle.exited) {
+      const collision = /address already in use/i.test(handle.output);
       return {
         text: [
           "## OCR viewer exited immediately",
@@ -407,30 +454,47 @@ export async function viewerAction(
           "```",
           "",
           `Command: \`${[ocrBin(), ...buildViewerArgs(params)].join(" ")}\``,
+          ...(collision
+            ? [
+                "",
+                'Another process holds that port. Stop the viewer this tool started with `action: "stop"`, or pass a different `addr`.',
+              ]
+            : []),
         ].join("\n"),
         details: { command: handle.command, logFile: handle.logFile },
         isError: true,
       };
     }
     const lines = [
-      "## OCR viewer started",
-      "",
-      handle.url !== undefined ? `URL: ${handle.url}` : "URL: not detected yet (check the log below).",
-      "",
-      `PID: ${String(handle.pid ?? "unknown")} · log: \`${handle.logFile}\``,
-      `Command: \`${[ocrBin(), ...buildViewerArgs(params)].join(" ")}\``,
+      handle.reused ? "## OCR viewer already running" : "## OCR viewer started",
       "",
       handle.url !== undefined
-        ? "Open the URL in a browser. Stop the viewer with `kill <pid>` when done."
-        : "The viewer may need a moment; the log above has the latest output.",
+        ? `URL: ${handle.url}`
+        : "URL: not detected yet (check the log below).",
+      "",
+      `PID: ${String(handle.pid ?? "unknown")}${
+        handle.logFile.length > 0 ? ` · log: \`${handle.logFile}\`` : ""
+      }`,
+      `Command: \`${[ocrBin(), ...buildViewerArgs(params)].join(" ")}\``,
+      "",
+      viewerAdvice(handle),
     ];
     if (handle.output.length > 0 && handle.url === undefined) {
       lines.push("", "```", handle.output.slice(0, 1000), "```");
     }
-    mctx.ui?.notify(handle.url !== undefined ? `OCR viewer: ${handle.url}` : "OCR viewer started", "info");
+    mctx.ui?.notify(
+      handle.url !== undefined ? `OCR viewer: ${handle.url}` : "OCR viewer started",
+      "info",
+    );
     return {
       text: lines.join("\n"),
-      details: { url: handle.url, pid: handle.pid, logFile: handle.logFile, command: handle.command },
+      details: {
+        url: handle.url,
+        pid: handle.pid,
+        logFile: handle.logFile,
+        command: handle.command,
+        reused: handle.reused,
+      },
       isError: false,
     };
   } catch (error) {
@@ -449,7 +513,8 @@ export async function configAction(
   mctx: ActionContext,
   params: ConfigActionParams,
 ): Promise<ActionResult> {
-  const action = params.action ?? (params.key !== undefined && params.value !== undefined ? "set" : "show");
+  const action =
+    params.action ?? (params.key !== undefined && params.value !== undefined ? "set" : "show");
   try {
     if (action === "show") {
       const view = await readOcrConfig(ocrConfigPath());
@@ -477,7 +542,7 @@ export async function configAction(
           JSON.stringify(shown ?? {}, null, 2),
           "```",
         ].join("\n"),
-        details: { path: view.path, exists: true, config: shown },
+        details: { path: view.path, exists: true, config: view.redacted },
         isError: false,
       };
     }
@@ -501,7 +566,11 @@ export async function configAction(
         return { text: "Usage: `/ocr-config unset <key>`", details: {}, isError: true };
       }
       await unsetOcrConfig(mctx, params.key);
-      return { text: `Removed \`${params.key}\` from ocr config.`, details: { key: params.key }, isError: false };
+      return {
+        text: `Removed \`${params.key}\` from ocr config.`,
+        details: { key: params.key },
+        isError: false,
+      };
     }
     const result = await testLlm(mctx);
     return {
@@ -534,7 +603,8 @@ export async function rulesAction(
   mctx: ActionContext,
   params: RulesActionParams,
 ): Promise<ActionResult> {
-  const action = params.action ?? (params.paths !== undefined && params.paths.length > 0 ? "check" : "scaffold");
+  const action =
+    params.action ?? (params.paths !== undefined && params.paths.length > 0 ? "check" : "scaffold");
   try {
     if (action === "check") {
       if (params.paths === undefined || params.paths.length === 0) {
@@ -552,7 +622,14 @@ export async function rulesAction(
         "## Effective review rules",
         "",
         ...results.map((result) =>
-          [`### \`${result.path}\`${result.ok ? "" : " — ocr reported an error"}`, "", "```", result.text, "```", ""].join("\n"),
+          [
+            `### \`${result.path}\`${result.ok ? "" : " — ocr reported an error"}`,
+            "",
+            "```",
+            result.text,
+            "```",
+            "",
+          ].join("\n"),
         ),
         "_Precedence: `--rule` → `./.opencodereview/rule.json` → `~/.opencodereview/rule.json` → built-ins._",
       ].join("\n");
@@ -576,9 +653,7 @@ export async function rulesAction(
         "```json",
         JSON.stringify(scaffold.content, null, 2),
         "```",
-        ...(scaffold.created
-          ? []
-          : ["", "Pass `--overwrite` to replace the existing file."]),
+        ...(scaffold.created ? [] : ["", "Pass `--overwrite` to replace the existing file."]),
       ].join("\n"),
       details: { path: scaffold.path, created: scaffold.created },
       isError: false,
@@ -602,14 +677,21 @@ export async function prAction(mctx: ActionContext, params: PrActionParams): Pro
   try {
     const detected = await detectPrTool(mctx.host, mctx.cwd);
     if (detected.tool === undefined) {
-      throw new OcrError("unsupported", detected.message ?? "No PR CLI available.", "Install `gh` (GitHub) or `glab` (GitLab) and authenticate it.");
+      throw new OcrError(
+        "unsupported",
+        detected.message ?? "No PR CLI available.",
+        "Install `gh` (GitHub) or `glab` (GitLab) and authenticate it.",
+      );
     }
     const pr = await viewPr(mctx.host, mctx.cwd, params.ref, detected.tool);
     if (pr.number === 0) {
       throw new OcrError("parse", `Could not determine the PR/MR number for "${params.ref}".`);
     }
     const refs = await preparePrRefs(mctx.host, mctx.cwd, pr);
-    const background = [pr.title, pr.body, params.background ?? ""].filter((s) => s.trim().length > 0).join("\n\n").slice(0, 20_000);
+    const background = [pr.title, pr.body, params.background ?? ""]
+      .filter((s) => s.trim().length > 0)
+      .join("\n\n")
+      .slice(0, 20_000);
     const outcome = await performReview(
       mctx,
       {
@@ -622,6 +704,7 @@ export async function prAction(mctx: ActionContext, params: PrActionParams): Pro
       { confidence: params.confidence ?? "high" },
     );
     let postMessage: string | undefined;
+    let posted = false;
     if (params.post === true) {
       const result = await postPrReview(mctx.host, mctx.cwd, pr, outcome.findings, async () => {
         if (mctx.ui === undefined) return false;
@@ -631,6 +714,7 @@ export async function prAction(mctx: ActionContext, params: PrActionParams): Pro
         );
       });
       postMessage = result.message;
+      posted = result.posted;
     }
     const summary = summarizeReview(outcome, {
       label: `${pr.tool === "gh" ? "PR" : "MR"} #${String(pr.number)} review`,
@@ -649,7 +733,7 @@ export async function prAction(mctx: ActionContext, params: PrActionParams): Pro
       text,
       details: {
         pr: { number: pr.number, title: pr.title, url: pr.url, tool: pr.tool },
-        posted: params.post === true && postMessage !== undefined && !postMessage.startsWith("gh api failed"),
+        posted,
         findings: outcome.findings,
         bodyPreview: formatPrReviewBody(outcome.findings, outcome.parsed.summary),
         command: outcome.command,
@@ -660,19 +744,3 @@ export async function prAction(mctx: ActionContext, params: PrActionParams): Pro
     return actionError(error);
   }
 }
-
-export function summarizeFindingsOnly(findings: readonly Finding[], summary?: ReviewSummary): string {
-  const sorted = sortFindings(findings);
-  const lines = sorted.map(
-    (f) => `- **${f.severity}** \`${f.path}:${String(f.startLine)}\` — ${truncate(f.content, 140)}`,
-  );
-  if (summary !== undefined) {
-    lines.unshift(
-      `Reviewed ${String(summary.filesReviewed)} file(s) · ${String(summary.comments)} comment(s)`,
-      "",
-    );
-  }
-  return lines.join("\n");
-}
-
-export type { DelegateParams, ReviewParams, ScanParams };

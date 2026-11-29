@@ -7,9 +7,8 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { severityRank } from "./cli.ts";
-import { applyFixes, type FixReport, type ReviewOutcome } from "./modes.ts";
+import { applyFixes, workspacePath, type FixReport, type ReviewOutcome } from "./modes.ts";
 import type { ConfidenceFilter, Finding } from "./types.ts";
 
 export interface UiHost {
@@ -57,7 +56,10 @@ function groupCounts(findings: readonly Finding[]): string {
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return [...counts.entries()]
-    .sort((a, b) => severityRank(a[0] as Finding["severity"]) - severityRank(b[0] as Finding["severity"]))
+    .sort(
+      (a, b) =>
+        severityRank(a[0] as Finding["severity"]) - severityRank(b[0] as Finding["severity"]),
+    )
     .map(([severity, count]) => `${String(count)} ${severity}`)
     .join(", ");
 }
@@ -110,15 +112,21 @@ export function summarizeReview(outcome: ReviewOutcome, opts: SummaryOptions = {
 
   if (hidden > 0) {
     lines.push(
-      `_${String(hidden)} lower-severity finding(s) hidden by the confidence filter. Use confidence:"all" to include them._`,
+      `_${String(hidden)} lower-severity finding(s) hidden by the confidence filter. Use \`--confidence all\` to include them._`,
       "",
     );
   }
   if (outcome.parsed.warnings.length > 0) {
-    lines.push(`_${String(outcome.parsed.warnings.length)} ocr warning(s); see details for the full list._`, "");
+    lines.push(
+      `_${String(outcome.parsed.warnings.length)} ocr warning(s); see details for the full list._`,
+      "",
+    );
   }
   if (outcome.sessionId !== undefined) {
-    lines.push(`Session: \`${outcome.sessionId}\` (resume with \`--resume ${outcome.sessionId}\`)`, "");
+    lines.push(
+      `Session: \`${outcome.sessionId}\` (resume with \`--resume ${outcome.sessionId}\`)`,
+      "",
+    );
   }
   if (outcome.outputFile !== undefined) lines.push(`Full JSON: \`${outcome.outputFile}\``);
   if (summary !== undefined && summary.budgetExceeded === true) {
@@ -152,7 +160,8 @@ export async function readCodeContext(
   line: number,
   radius = 6,
 ): Promise<string[]> {
-  const abs = relPath.startsWith("/") ? relPath : join(cwd, relPath);
+  const abs = workspacePath(cwd, relPath);
+  if (abs === undefined) return [`(outside the workspace: ${relPath})`];
   const text = await readFile(abs, "utf8").catch(() => undefined);
   if (text === undefined) return [`(could not read ${relPath})`];
   const all = text.split("\n");
@@ -173,7 +182,9 @@ export function formatFixReport(report: FixReport, title = "OCR fix"): string {
     `Applied ${String(report.applied.length)} · skipped ${String(report.skipped.length)} · ${String(report.files.length)} file(s)${report.dryRun ? " (dry run)" : ""}`,
   ];
   for (const item of report.applied) {
-    lines.push(`- ✅ \`${item.finding.path}:${String(item.finding.startLine)}\` — ${truncate(item.finding.content, 90)}`);
+    lines.push(
+      `- ✅ \`${item.finding.path}:${String(item.finding.startLine)}\` — ${truncate(item.finding.content, 90)}`,
+    );
   }
   for (const item of report.skipped) {
     lines.push(
@@ -191,10 +202,9 @@ const BACK = "← Back";
 const DONE = "Done";
 
 export interface PresentOptions {
-  confidence?: ConfidenceFilter;
   title?: string;
   cwd: string;
-  onFix?: (findings: Finding[]) => Promise<string>;
+  onFix?: (findings: Finding[]) => Promise<FixReport>;
 }
 
 /**
@@ -211,10 +221,30 @@ export async function presentFindings(
     ui.notify("Open Code Review: no findings to inspect.", "info");
     return;
   }
-  const fix = opts.onFix ?? (async (batch: Finding[]) => {
-    const report = await applyFixes({ host: { exec: async () => ({ stdout: "", stderr: "", code: 0 }) }, cwd: opts.cwd }, batch, { confidence: "all" });
-    return formatFixReport(report);
-  });
+  const fix =
+    opts.onFix ??
+    (async (batch: Finding[]) => {
+      return await applyFixes({ cwd: opts.cwd }, batch, { confidence: "all" });
+    });
+
+  /** Apply a batch and report what actually happened. */
+  const runFix = async (batch: Finding[]): Promise<string | undefined> => {
+    try {
+      const report = await fix(batch);
+      const applied = report.applied.length;
+      ui.notify(
+        applied === 0 ? "No fixes were applied." : `Applied ${String(applied)} fix(es).`,
+        applied === 0 ? "warning" : "info",
+      );
+      return formatFixReport(report);
+    } catch (error) {
+      ui.notify(
+        `OCR fix failed: ${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+      return undefined;
+    }
+  };
 
   const ordered = [...findings].sort((a, b) => {
     const bySeverity = severityRank(a.severity) - severityRank(b.severity);
@@ -226,17 +256,18 @@ export async function presentFindings(
     (finding, index) =>
       `${String(index + 1)}. ${severityBadge(finding.severity)} ${finding.path}:${String(finding.startLine)} — ${truncate(finding.content, 70)}`,
   );
-  const fixable = ordered.filter((f) => f.suggestionCode !== undefined && f.existingCode !== undefined);
-  const options = [
-    ...labels,
-    ...(fixable.length > 0 ? [FIX_ALL] : []),
-    DONE,
-  ];
+  const fixable = ordered.filter(
+    (f) => f.suggestionCode !== undefined && f.existingCode !== undefined,
+  );
+  const options = [...labels, ...(fixable.length > 0 ? [FIX_ALL] : []), DONE];
 
   ui.setStatus("ocr", `OCR: ${String(ordered.length)} finding(s)`);
   try {
     for (;;) {
-      const choice = await ui.select(`${opts.title ?? "OCR findings"} (${groupCounts(ordered)})`, options);
+      const choice = await ui.select(
+        `${opts.title ?? "OCR findings"} (${groupCounts(ordered)})`,
+        options,
+      );
       if (choice === undefined || choice === DONE) return;
       if (choice === FIX_ALL) {
         const approved = await ui.confirm(
@@ -244,10 +275,11 @@ export async function presentFindings(
           `Apply the proposed replacement for ${String(fixable.length)} finding(s)?`,
         );
         if (!approved) continue;
-        const message = await fix(fixable);
-        ui.notify("OCR fixes applied.", "info");
-        ui.setWidget(WIDGET_KEY, message.split("\n"));
-        await ui.select("Fix result — press Enter to continue", [BACK]);
+        const message = await runFix(fixable);
+        if (message !== undefined) {
+          ui.setWidget(WIDGET_KEY, message.split("\n"));
+          await ui.select("Fix result — press Enter to continue", [BACK]);
+        }
         ui.setWidget(WIDGET_KEY, undefined);
         continue;
       }
@@ -258,10 +290,14 @@ export async function presentFindings(
 
       ui.setWidget(WIDGET_KEY, findingDetail(finding));
       for (;;) {
-        const action = await ui.select(
-          `${finding.path}:${String(finding.startLine)}`,
-          [SHOW_CODE, JUMP, FIX_ONE, BACK],
-        );
+        const fixableHere =
+          finding.suggestionCode !== undefined && finding.existingCode !== undefined;
+        const action = await ui.select(`${finding.path}:${String(finding.startLine)}`, [
+          SHOW_CODE,
+          JUMP,
+          ...(fixableHere ? [FIX_ONE] : []),
+          BACK,
+        ]);
         if (action === undefined || action === BACK) break;
         if (action === SHOW_CODE) {
           const context = await readCodeContext(opts.cwd, finding.path, finding.startLine);
@@ -276,10 +312,11 @@ export async function presentFindings(
         if (action === FIX_ONE) {
           const approved = await ui.confirm("Apply fix", truncate(finding.content, 300));
           if (!approved) continue;
-          const message = await fix([finding]);
-          ui.notify("OCR fix processed.", "info");
-          ui.setWidget(WIDGET_KEY, message.split("\n"));
-          await ui.select("Fix result — press Enter to continue", [BACK]);
+          const message = await runFix([finding]);
+          if (message !== undefined) {
+            ui.setWidget(WIDGET_KEY, message.split("\n"));
+            await ui.select("Fix result — press Enter to continue", [BACK]);
+          }
         }
       }
       ui.setWidget(WIDGET_KEY, undefined);

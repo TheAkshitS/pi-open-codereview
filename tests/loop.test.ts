@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import { diffFindings, fingerprintFinding, loopDecision } from "../src/modes.ts";
 import type { Finding } from "../src/types.ts";
 
@@ -21,7 +21,9 @@ describe("fingerprintFinding", () => {
   });
 
   it("separates findings by path and category", () => {
-    expect(fingerprintFinding(finding({}))).not.toBe(fingerprintFinding(finding({ path: "src/b.ts" })));
+    expect(fingerprintFinding(finding({}))).not.toBe(
+      fingerprintFinding(finding({ path: "src/b.ts" })),
+    );
     expect(fingerprintFinding(finding({ category: "security" }))).not.toBe(
       fingerprintFinding(finding({ category: "bug" })),
     );
@@ -48,41 +50,74 @@ describe("diffFindings", () => {
 
 describe("loopDecision", () => {
   it("stops when the round is clean", () => {
-    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 0, fixable: 0 })).toEqual({
+    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 0, fixable: 0, applied: 0 })).toEqual({
       stop: true,
       reason: "clean",
     });
   });
 
   it("stops when nothing can be auto-fixed", () => {
-    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 2, fixable: 0 })).toEqual({
+    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 2, fixable: 0, applied: 0 })).toEqual({
       stop: true,
       reason: "no fixable findings",
     });
   });
 
   it("stops at maxRounds even with fixable findings", () => {
-    expect(loopDecision({ round: 3, maxRounds: 3, remaining: 1, fixable: 1 })).toEqual({
+    expect(loopDecision({ round: 3, maxRounds: 3, remaining: 1, fixable: 1, applied: 1 })).toEqual({
       stop: true,
       reason: "max rounds reached",
     });
   });
 
   it("continues while fixes remain and rounds are left", () => {
-    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 2, fixable: 2 }).stop).toBe(false);
+    expect(
+      loopDecision({ round: 1, maxRounds: 3, remaining: 2, fixable: 2, applied: 2 }).stop,
+    ).toBe(false);
   });
 
   it("can keep verifying after a clean round when stopOnClean is false", () => {
     expect(
-      loopDecision({ round: 1, maxRounds: 3, remaining: 0, fixable: 0, stopOnClean: false }),
+      loopDecision({
+        round: 1,
+        maxRounds: 3,
+        remaining: 0,
+        fixable: 0,
+        stopOnClean: false,
+        applied: 0,
+      }),
     ).toEqual({ stop: false, reason: "clean (stopOnClean disabled)" });
-    const last = loopDecision({ round: 3, maxRounds: 3, remaining: 0, fixable: 0, stopOnClean: false });
+    const last = loopDecision({
+      round: 3,
+      maxRounds: 3,
+      remaining: 0,
+      fixable: 0,
+      stopOnClean: false,
+      applied: 0,
+    });
     expect(last.stop).toBe(true);
     expect(last.reason).toContain("max rounds");
   });
 
   it("caps maxRounds to 1..5 at the action boundary (documented default 3)", () => {
     // The clamp lives in runLoopMode; this asserts the decision contract it feeds.
-    expect(loopDecision({ round: 5, maxRounds: 5, remaining: 0, fixable: 0 }).stop).toBe(true);
+    expect(
+      loopDecision({ round: 5, maxRounds: 5, remaining: 0, fixable: 0, applied: 0 }).stop,
+    ).toBe(true);
+  });
+});
+
+describe("loopDecision with unapplied fixes", () => {
+  it("stops when fixable findings produced no applied fix", () => {
+    expect(loopDecision({ round: 1, maxRounds: 3, remaining: 2, fixable: 2, applied: 0 })).toEqual({
+      stop: true,
+      reason: "no fixes were applied",
+    });
+  });
+
+  it("keeps looping while fixes land", () => {
+    expect(
+      loopDecision({ round: 1, maxRounds: 3, remaining: 1, fixable: 2, applied: 1 }).stop,
+    ).toBe(false);
   });
 });

@@ -5,24 +5,37 @@
  */
 
 import { execFile } from "node:child_process";
+import { DEFAULT_MAX_BUFFER } from "../src/spawn.ts";
 import type { ExecHost } from "../src/types.ts";
 
 export const nodeHost: ExecHost = {
   exec(command, args, options) {
     return new Promise((resolve, reject) => {
-      const child = execFile(
+      execFile(
         command,
         [...args],
         {
           cwd: options?.cwd,
           timeout: options?.timeout,
-          maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
+          maxBuffer: options?.maxBuffer ?? DEFAULT_MAX_BUFFER,
           signal: options?.signal,
           encoding: "utf8",
         },
         (error, stdout, stderr) => {
           if (error !== null) {
-            const code = typeof error.code === "number" ? error.code : (error as NodeJS.ErrnoException).code;
+            const code =
+              typeof error.code === "number" ? error.code : (error as NodeJS.ErrnoException).code;
+            if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+              // The real host caps the buffer and resolves instead of failing.
+              resolve({
+                stdout: stdout ?? "",
+                stderr: stderr ?? "",
+                code: 0,
+                killed: false,
+                truncated: true,
+              });
+              return;
+            }
             if (typeof code === "string") {
               reject(new Error(`spawn ${command} ${code}`));
               return;
@@ -30,7 +43,7 @@ export const nodeHost: ExecHost = {
             resolve({
               stdout: stdout ?? "",
               stderr: stderr ?? "",
-              code: typeof code === "number" ? code : 1,
+              code: typeof code === "number" ? code : null,
               killed: (error as { killed?: boolean }).killed === true,
             });
             return;
@@ -38,7 +51,6 @@ export const nodeHost: ExecHost = {
           resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code: 0, killed: false });
         },
       );
-      child.on("error", reject);
     });
   },
 };

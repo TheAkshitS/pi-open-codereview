@@ -1,23 +1,69 @@
 {
   "name": "pi-open-codereview",
   "version": "0.1.0",
-  "description": "Open Code Review (ocr) for pi: review, scan, delegate, fix, loop, config, rules, viewer and PR workflows",
-  "type": "module",
-  "license": "MIT",
   "private": false,
+  "description": "Open Code Review (ocr) for pi: review, scan, delegate, fix, loop, config, rules, viewer and PR workflows",
   "keywords": [
-    "pi-package",
-    "pi-extension",
-    "open-code-review",
+    "code-review",
     "ocr",
-    "code-review"
+    "open-code-review",
+    "pi-extension",
+    "pi-package"
   ],
+  "homepage": "https://github.com/TheAkshitS/pi-open-codereview#readme",
+  "bugs": {
+    "url": "https://github.com/TheAkshitS/pi-open-codereview/issues"
+  },
+  "license": "MIT",
+  "author": "Akshit Sharma",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheAkshitS/pi-open-codereview.git"
+  },
   "files": [
     "src",
     "skills",
+    "assets",
     "README.md",
     "CHANGELOG.md"
   ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "vp check",
+    "fmt": "vp check --fix",
+    "test": "vp test",
+    "check": "vp run typecheck && vp check && vp test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "^26.6.11",
+    "typebox": "1.4.7",
+    "typescript": "^7.0.2",
+    "vite-plus": "^1.8.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "packageManager": "pnpm@12.23.0",
   "pi": {
     "extensions": [
       "./src/index.ts"
@@ -25,26 +71,5 @@
     "skills": [
       "./skills"
     ]
-  },
-  "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "check:load": "bun run scripts/load-check.ts",
-    "check": "bun run typecheck && bun test && bun run check:load"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.7.0"
-  },
-  "peerDependenciesMeta": {
-    "@earendil-works/pi-coding-agent": {
-      "optional": true
-    }
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@types/bun": "^1.3.9",
-    "@types/node": "^24.0.0",
-    "typebox": "1.3.27",
-    "typescript": "^5.9.2"
   }
 }

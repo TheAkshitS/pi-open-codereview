@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import {
   extractSessionId,
   filterFindings,
@@ -86,11 +86,15 @@ describe("parseReview", () => {
   it("drops entries without path or content and clamps endLine", () => {
     expect(normalizeFinding({ content: "no path" })).toBeUndefined();
     expect(normalizeFinding({ path: "x.ts" })).toBeUndefined();
-    expect(normalizeFinding({ path: "x.ts", content: "c", start_line: 5, end_line: 1 })?.endLine).toBe(5);
+    expect(
+      normalizeFinding({ path: "x.ts", content: "c", start_line: 5, end_line: 1 })?.endLine,
+    ).toBe(5);
   });
 
   it("never invents a severity", () => {
-    expect(normalizeFinding({ path: "x", content: "c", severity: "urgent" })?.severity).toBe("unknown");
+    expect(normalizeFinding({ path: "x", content: "c", severity: "urgent" })?.severity).toBe(
+      "unknown",
+    );
     expect(normalizeFinding({ path: "x", content: "c" })?.severity).toBe("unknown");
   });
 
@@ -123,7 +127,8 @@ describe("parseJsonLoose", () => {
 
 describe("session id extraction", () => {
   it("reads the --resume hint from stderr", () => {
-    const stderr = "interrupted\nSession: 123e4567-e89b-12d3-a456-426614174000 (retry with: --resume 123e4567-e89b-12d3-a456-426614174000)";
+    const stderr =
+      "interrupted\nSession: 123e4567-e89b-12d3-a456-426614174000 (retry with: --resume 123e4567-e89b-12d3-a456-426614174000)";
     expect(extractSessionId("", stderr)).toBe("123e4567-e89b-12d3-a456-426614174000");
   });
 

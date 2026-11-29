@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,7 +57,9 @@ describe("rule resolution formatting", () => {
   });
 
   it("ships a valid scaffold template", () => {
-    const template = ruleTemplate() as { rules: { path: string; rule: string; merge_system_rule: boolean }[] };
+    const template = ruleTemplate() as {
+      rules: { path: string; rule: string; merge_system_rule: boolean }[];
+    };
     expect(Array.isArray(template.rules)).toBe(true);
     expect(template.rules[0]?.path).toContain("**/*");
     expect(typeof template.rules[0]?.merge_system_rule).toBe("boolean");
@@ -120,11 +122,35 @@ describe("config redaction", () => {
     await writeFile(path, JSON.stringify({ provider: "x", llm: { auth_token: "secret" } }), "utf8");
     const view = await readOcrConfig(path);
     expect(view.exists).toBe(true);
-    expect((view.redacted as Record<string, unknown>)["llm"]).toEqual({ auth_token: "***redacted***" });
+    expect((view.redacted as Record<string, unknown>)["llm"]).toEqual({
+      auth_token: "***redacted***",
+    });
     expect((view.config as { llm: { auth_token: string } }).llm.auth_token).toBe("secret");
   });
 
   it("defaults to ~/.opencodereview/config.json", () => {
     expect(ocrConfigPath("/home/x")).toBe("/home/x/.opencodereview/config.json");
+  });
+});
+
+describe("redactSecrets", () => {
+  it("redacts the common credential spellings, not just password/token", () => {
+    expect(
+      redactSecrets({
+        passwd: "p",
+        clientSecret: "c",
+        private_key: "k",
+        access_key: "a",
+        authorization: "Bearer x",
+        endpoint: "https://example.test",
+      }),
+    ).toEqual({
+      passwd: "***redacted***",
+      clientSecret: "***redacted***",
+      private_key: "***redacted***",
+      access_key: "***redacted***",
+      authorization: "***redacted***",
+      endpoint: "https://example.test",
+    });
   });
 });

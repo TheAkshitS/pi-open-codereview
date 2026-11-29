@@ -6,7 +6,7 @@
  * OCR config may point at an expired key.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { execFile } from "node:child_process";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,7 +27,9 @@ const cwd = await mkdtemp(join(tmpdir(), "ocr-integration-"));
 
 const ocr = await probeOcr(nodeHost, cwd);
 const git = await probeGit(nodeHost, cwd);
-const llm = ocr.available ? await testLlm({ host: nodeHost, cwd }) : { ok: false, output: "ocr missing" };
+const llm = ocr.available
+  ? await testLlm({ host: nodeHost, cwd })
+  : { ok: false, output: "ocr missing" };
 
 beforeAll(async () => {
   if (!ocr.available) return;
@@ -84,11 +86,9 @@ describe("deterministic ocr endpoints", () => {
   });
 
   it("delegate rule resolves the same rules through a direct call", async () => {
-    const { groups } = await (await import("../src/modes.ts")).fetchRuleGroups(
-      { host: nodeHost, cwd },
-      ["auth.js"],
-      {},
-    );
+    const { groups } = await (
+      await import("../src/modes.ts")
+    ).fetchRuleGroups({ host: nodeHost, cwd }, ["auth.js"], {});
     expect(groups.length).toBeGreaterThan(0);
     expect(groups[0]?.rule.length).toBeGreaterThan(50);
     expect(groups[0]?.files).toContain("auth.js");

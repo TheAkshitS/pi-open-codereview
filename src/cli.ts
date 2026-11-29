@@ -9,6 +9,7 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ProgressDetail } from "./progress.ts";
 import type {
   Effort,
   ExecHost,
@@ -55,6 +56,8 @@ export function assertRef(label: string, value: string): string {
 }
 
 export function assertSafePath(label: string, value: string): string {
+  // Control characters are rejected on purpose: this is the CLI-argument injection guard.
+  // oxlint-disable-next-line no-control-regex
   if (value.length === 0 || /[\u0000-\u001f]/.test(value) || value.startsWith("-")) {
     throw new OcrError("input", `Invalid ${label} "${value}".`);
   }
@@ -63,7 +66,7 @@ export function assertSafePath(label: string, value: string): string {
 
 export function assertPathList(label: string, value: string): string {
   const parts = value.split(",").map((p) => p.trim());
-  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+  if (parts.some((p) => p.length === 0)) {
     throw new OcrError("input", `Invalid ${label} "${value}": empty path in list.`);
   }
   for (const part of parts) assertSafePath(label, part);
@@ -72,14 +75,20 @@ export function assertPathList(label: string, value: string): string {
 
 function assertInteger(label: string, value: number, min: number, max: number): number {
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new OcrError("input", `Invalid ${label} ${String(value)}: expected integer ${min}..${max}.`);
+    throw new OcrError(
+      "input",
+      `Invalid ${label} ${String(value)}: expected integer ${min}..${max}.`,
+    );
   }
   return value;
 }
 
 function assertEnum<T extends string>(label: string, value: string, allowed: readonly T[]): T {
   if (!(allowed as readonly string[]).includes(value)) {
-    throw new OcrError("input", `Invalid ${label} "${value}": expected one of ${allowed.join(", ")}.`);
+    throw new OcrError(
+      "input",
+      `Invalid ${label} "${value}": expected one of ${allowed.join(", ")}.`,
+    );
   }
   return value as T;
 }
@@ -94,7 +103,12 @@ function pushRef(args: string[], flag: string, value: string | undefined): void 
   args.push(flag, assertRef(flag, value));
 }
 
-function pushEnum(args: string[], flag: string, value: string | undefined, allowed: readonly string[]): void {
+function pushEnum(
+  args: string[],
+  flag: string,
+  value: string | undefined,
+  allowed: readonly string[],
+): void {
   if (value === undefined || value === "") return;
   args.push(flag, assertEnum(flag, value, allowed));
 }
@@ -111,6 +125,8 @@ function pushInt(
 }
 
 export const EFFORTS: readonly Effort[] = ["low", "medium", "high"];
+export type BatchStrategy = "none" | "by-language" | "by-directory";
+export const BATCH_STRATEGIES: readonly BatchStrategy[] = ["none", "by-language", "by-directory"];
 export const FORMATS = ["text", "json", "sarif"] as const;
 export const VIEWER_OPEN = ["auto", "always", "never"] as const;
 
@@ -141,6 +157,8 @@ export interface ReviewParams {
   maxGitProcs?: number;
   noFilter?: boolean;
   output?: string;
+  /** How much of ocr's stderr progress stream to surface. */
+  progress?: ProgressDetail;
 }
 
 export interface ScanParams {
@@ -161,9 +179,13 @@ export interface ScanParams {
   maxTools?: number;
   maxGitProcs?: number;
   noPlan?: boolean;
+  /** `ocr scan`'s BATCH_STRATEGY override. */
+  batch?: BatchStrategy;
   noDedup?: boolean;
   noSummary?: boolean;
   output?: string;
+  /** How much of ocr's stderr progress stream to surface. */
+  progress?: ProgressDetail;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -176,7 +198,11 @@ export interface ScanParams {
  * `outputFile` is the JSON destination chosen by the runner; when omitted the
  * caller's own `params.output` is used (if any).
  */
-export function buildReviewArgs(params: ReviewParams, outputFile?: string): string[] {
+export function buildReviewArgs(
+  params: ReviewParams,
+  outputFile?: string,
+  audience: OcrAudience = "agent",
+): string[] {
   const args: string[] = ["review"];
 
   if (params.commit !== undefined) {
@@ -213,14 +239,18 @@ export function buildReviewArgs(params: ReviewParams, outputFile?: string): stri
   pushInt(args, "--max-git-procs", params.maxGitProcs, 1, 256);
   if (params.noFilter === true) args.push("--no-filter");
 
-  args.push("--format", "json", "--audience", "agent");
+  args.push("--format", "json", "--audience", audience);
   const out = outputFile ?? params.output;
   if (out !== undefined) args.push("--output", assertSafePath("--output", out));
   return args;
 }
 
 /** `ocr scan` has no `--effort` or ref flags in ocr 1.14.x (verified). */
-export function buildScanArgs(params: ScanParams, outputFile?: string): string[] {
+export function buildScanArgs(
+  params: ScanParams,
+  outputFile?: string,
+  audience: OcrAudience = "agent",
+): string[] {
   const args: string[] = ["scan"];
   if (params.path !== undefined) args.push("--path", assertPathList("--path", params.path));
   if (params.preview === true) args.push("--preview");
@@ -242,11 +272,12 @@ export function buildScanArgs(params: ScanParams, outputFile?: string): string[]
   pushInt(args, "--max-tokens-budget", params.maxTokensBudget, 1, 1_000_000_000);
   pushInt(args, "--max-tools", params.maxTools, 1, 1000);
   pushInt(args, "--max-git-procs", params.maxGitProcs, 1, 256);
+  pushEnum(args, "--batch", params.batch, BATCH_STRATEGIES);
   if (params.noPlan === true) args.push("--no-plan");
   if (params.noDedup === true) args.push("--no-dedup");
   if (params.noSummary === true) args.push("--no-summary");
 
-  args.push("--format", "json", "--audience", "agent");
+  args.push("--format", "json", "--audience", audience);
   const out = outputFile ?? params.output;
   if (out !== undefined) args.push("--output", assertSafePath("--output", out));
   return args;
@@ -276,7 +307,8 @@ const delegateScope = (args: string[], params: DelegateParams): void => {
   pushString(args, "--background", params.background, "--background");
   pushString(args, "--background-file", params.backgroundFile, "--background-file");
   pushString(args, "--repo", params.repo, "--repo");
-  if (params.exclude !== undefined) args.push("--exclude", assertSafePath("--exclude", params.exclude));
+  if (params.exclude !== undefined)
+    args.push("--exclude", assertSafePath("--exclude", params.exclude));
   pushString(args, "--rule", params.rule, "--rule");
   pushInt(args, "--max-git-procs", params.maxGitProcs, 1, 256);
 };
@@ -299,7 +331,10 @@ export function buildDelegateRuleArgs(paths: readonly string[], params: Delegate
   return args;
 }
 
-export function buildRulesCheckArgs(path: string, params: { repo?: string; rule?: string } = {}): string[] {
+export function buildRulesCheckArgs(
+  path: string,
+  params: { repo?: string; rule?: string } = {},
+): string[] {
   const args = ["rules", "check", assertSafePath("path", path)];
   pushString(args, "--repo", params.repo, "--repo");
   pushString(args, "--rule", params.rule, "--rule");
@@ -309,6 +344,10 @@ export function buildRulesCheckArgs(path: string, params: { repo?: string; rule?
 export function buildConfigSetArgs(key: string, value: string): string[] {
   if (!/^[A-Za-z0-9_.-]+$/.test(key)) throw new OcrError("input", `Invalid config key "${key}".`);
   if (value.length === 0) throw new OcrError("input", "Config value must not be empty.");
+  // oxlint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f]/.test(value) || value.startsWith("-")) {
+    throw new OcrError("input", `Invalid config value "${value}".`);
+  }
   return ["config", "set", key, value];
 }
 
@@ -340,6 +379,8 @@ export interface RunOptions {
   cwd: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** When set, stderr is streamed line-by-line instead of buffered. */
+  onStderrLine?: (line: string) => void;
 }
 
 function isMissingBinary(error: unknown, bin: string): boolean {
@@ -357,16 +398,21 @@ export async function runOcr(
   const argv = [...args];
   const started = Date.now();
   try {
-    const result = await host.exec(bin, argv, {
+    const common = {
       cwd: opts.cwd,
       signal: opts.signal,
       timeout: opts.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
       maxBuffer: MAX_OUTPUT_BYTES,
-    });
+    };
+    const stream = opts.onStderrLine;
+    const result =
+      stream !== undefined && host.stream !== undefined
+        ? await host.stream(bin, argv, { ...common, onStderrLine: stream })
+        : await host.exec(bin, argv, common);
     const durationMs = Date.now() - started;
     const stdout = result.stdout ?? "";
     const stderr = result.stderr ?? "";
-    const code = typeof result.code === "number" ? result.code : result.killed ? 143 : 0;
+    const code = typeof result.code === "number" ? result.code : result.killed ? 143 : 1;
     const sessionId = extractSessionId(stdout, stderr);
     return {
       ok: code === 0,
@@ -417,26 +463,33 @@ export interface JsonRun {
  * cannot be truncated. A caller-supplied `output` is preserved; otherwise a
  * temp directory is created and removed afterwards.
  */
+export type OcrAudience = "human" | "agent";
+
 export async function runOcrJson(
   host: ExecHost,
-  buildArgs: (outputFile: string) => string[],
+  buildArgs: (outputFile: string, audience: OcrAudience) => string[],
   opts: RunOptions & { output?: string; keepOutput?: boolean },
 ): Promise<JsonRun> {
   let dir: string | undefined;
   let outputFile: string;
   if (opts.output !== undefined) {
     outputFile = opts.output;
+    // A file left over from an earlier run must never be read as this run's result.
+    await rm(outputFile, { force: true });
   } else {
     dir = await mkdtemp(join(tmpdir(), "pi-ocr-"));
     outputFile = join(dir, "result.json");
   }
 
-  const args = buildArgs(outputFile);
   try {
+    const args = buildArgs(outputFile, opts.onStderrLine === undefined ? "agent" : "human");
     const result = await runOcr(host, args, opts);
     let text = "";
     try {
       const info = await stat(outputFile);
+      if (info.size > MAX_OUTPUT_BYTES) {
+        throw new OcrError("parse", `ocr JSON output exceeds ${String(MAX_OUTPUT_BYTES)} bytes.`);
+      }
       if (info.size > 0) text = await readFile(outputFile, "utf8");
     } catch {
       /* no file: fall back to stdout below */
@@ -473,21 +526,18 @@ export function parseJsonLoose(text: string): JsonValue {
   } catch {
     /* try the outermost object/array below */
   }
-  const start = trimmed.search(/[[{]/);
   const end = Math.max(trimmed.lastIndexOf("}"), trimmed.lastIndexOf("]"));
-  if (start >= 0 && end > start) {
-    const slice = trimmed.slice(start, end + 1);
+  for (let start = 0; start < end; start += 1) {
+    if (trimmed[start] !== "{" && trimmed[start] !== "[") continue;
     try {
-      return JSON.parse(slice) as JsonValue;
+      return JSON.parse(trimmed.slice(start, end + 1)) as JsonValue;
     } catch {
-      /* fall through */
+      /* try the next candidate start */
     }
   }
   const snippet = trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed;
   throw new OcrError("parse", `Could not parse ocr JSON output: ${snippet}`);
 }
-
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 /** Extract a resumable session id from stdout, stderr or JSON text. */
 export function extractSessionId(...texts: readonly string[]): string | undefined {
@@ -501,7 +551,7 @@ export function extractSessionId(...texts: readonly string[]): string | undefine
     const match = re.exec(joined);
     if (match?.[1] !== undefined) return match[1];
   }
-  return UUID_RE.exec(joined)?.[0];
+  return undefined;
 }
 
 const SEVERITIES: readonly Severity[] = ["critical", "high", "medium", "low"];
@@ -565,7 +615,8 @@ export function normalizeFinding(value: unknown): Finding | undefined {
   const content = description ?? title;
   if (content === undefined) return undefined;
 
-  const startLine = firstNumber(record, ["start_line", "startLine", "line", "line_start", "lineStart"]) ?? 0;
+  const startLine =
+    firstNumber(record, ["start_line", "startLine", "line", "line_start", "lineStart"]) ?? 0;
   const endLine = firstNumber(record, ["end_line", "endLine", "line_end", "lineEnd"]) ?? startLine;
   const severity = normalizeSeverity(record["severity"] ?? record["level"]);
   const category = firstString(record, ["category", "type"]);
@@ -576,7 +627,12 @@ export function normalizeFinding(value: unknown): Finding | undefined {
     "replacement",
     "fixed_code",
   ]);
-  const existingCode = firstString(record, ["existing_code", "existingCode", "original_code", "code"]);
+  const existingCode = firstString(record, [
+    "existing_code",
+    "existingCode",
+    "original_code",
+    "code",
+  ]);
   const thinking = firstString(record, ["thinking", "reasoning", "analysis"]);
 
   return {
@@ -763,7 +819,10 @@ export async function probeOcr(host: ExecHost, cwd: string): Promise<Probe> {
     });
     const text = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
     if ((result.code ?? 0) !== 0) {
-      return { available: false, message: text || `\`${bin} --version\` exited ${String(result.code)}` };
+      return {
+        available: false,
+        message: text || `\`${bin} --version\` exited ${String(result.code)}`,
+      };
     }
     return { available: true, version: text.split("\n")[0] ?? text };
   } catch (error) {
@@ -780,7 +839,10 @@ export async function probeOcr(host: ExecHost, cwd: string): Promise<Probe> {
 export const MIN_GIT: Version = { major: 2, minor: 41, patch: 0 };
 
 /** Check git and enforce the >= 2.41 requirement used by ocr. */
-export async function probeGit(host: ExecHost, cwd: string): Promise<Probe & { supported?: boolean }> {
+export async function probeGit(
+  host: ExecHost,
+  cwd: string,
+): Promise<Probe & { supported?: boolean }> {
   try {
     const result = await host.exec("git", ["--version"], {
       cwd,
@@ -793,7 +855,12 @@ export async function probeGit(host: ExecHost, cwd: string): Promise<Probe & { s
     }
     const version = parseVersion(text);
     if (version === undefined) {
-      return { available: true, version: text, supported: false, message: "Could not parse git version." };
+      return {
+        available: true,
+        version: text,
+        supported: false,
+        message: "Could not parse git version.",
+      };
     }
     return {
       available: true,

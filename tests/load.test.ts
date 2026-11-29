@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import openCodeReviewExtension from "../src/index.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -26,6 +26,9 @@ const fakePi = {
   },
   registerCommand(name: string) {
     commands.push(name);
+  },
+  on() {
+    return undefined;
   },
   sendMessage(message: unknown) {
     messages.push(message);

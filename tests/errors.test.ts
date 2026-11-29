@@ -1,13 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it } from "vite-plus/test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  probeGit,
-  probeOcr,
-  runOcr,
-  runOcrJson,
-} from "../src/cli.ts";
+import { probeGit, probeOcr, runOcr, runOcrJson } from "../src/cli.ts";
 import { failureFromRun } from "../src/modes.ts";
 import { OcrError, type ExecHost } from "../src/types.ts";
 import { hostReturning, hostThrowing } from "./helpers.ts";
@@ -36,7 +31,10 @@ describe("missing binaries", () => {
     const older = await probeGit(hostReturning({ stdout: "git version 1.9.0\n" }), "/tmp");
     expect(older.supported).toBe(false);
 
-    const fine = await probeGit(hostReturning({ stdout: "git version 2.54.0 (Apple Git-157)\n" }), "/tmp");
+    const fine = await probeGit(
+      hostReturning({ stdout: "git version 2.54.0 (Apple Git-157)\n" }),
+      "/tmp",
+    );
     expect(fine.supported).toBe(true);
   });
 });
@@ -45,7 +43,8 @@ describe("non-zero exits", () => {
   it("records code, stderr and session id without throwing", async () => {
     const host = hostReturning({
       code: 1,
-      stderr: "interrupted\nSession: 123e4567-e89b-12d3-a456-426614174000 (retry with: --resume 123e4567-e89b-12d3-a456-426614174000)",
+      stderr:
+        "interrupted\nSession: 123e4567-e89b-12d3-a456-426614174000 (retry with: --resume 123e4567-e89b-12d3-a456-426614174000)",
     });
     const result = await runOcr(host, ["review"], { cwd: "/tmp" });
     expect(result.ok).toBe(false);
@@ -122,9 +121,9 @@ describe("JSON output handling", () => {
 
   it("throws a parse error with a snippet for unparseable output", async () => {
     const host = hostReturning({ stdout: "totally not json" });
-    const error = await runOcrJson(host, (out) => ["review", "--output", out], { cwd: "/tmp" }).catch(
-      (e: unknown) => e,
-    );
+    const error = await runOcrJson(host, (out) => ["review", "--output", out], {
+      cwd: "/tmp",
+    }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(OcrError);
     expect((error as OcrError).kind).toBe("parse");
     expect((error as OcrError).message).toContain("totally not json");

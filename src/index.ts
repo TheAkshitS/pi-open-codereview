@@ -22,6 +22,7 @@ import {
   SCAN_FLAGS,
   VIEWER_FLAGS,
   boolFlag,
+  detailFlag,
   inferSubcommand,
   numberFlag,
   parseFlags,
@@ -52,7 +53,9 @@ import {
   viewerAction,
   type ActionContext,
 } from "./actions.ts";
-import type { ConfidenceFilter } from "./types.ts";
+import type { ConfidenceFilter, ExecHost } from "./types.ts";
+import { DEFAULT_VIEWER_ADDR, stopViewer } from "./modes.ts";
+import { spawnCollect } from "./spawn.ts";
 
 /* -------------------------------------------------------------------------- */
 /* Shared helpers                                                             */
@@ -74,31 +77,36 @@ function confidenceOf(params: { confidence?: ConfidenceFilter | undefined }): Co
   return params.confidence ?? "high";
 }
 
-function progressTo(
-  pi: ExtensionAPI,
-  ctx: ExtensionToolContext,
-  signal: AbortSignal | undefined,
-): ActionContext {
+/** `pi.exec` buffers output; add the streaming variant so long runs report progress. */
+function streamHost(pi: ExtensionAPI): ExecHost {
   return {
-    host: pi,
-    cwd: ctx.cwd,
-    ui: ctx.ui,
-    ...(signal !== undefined ? { signal } : {}),
-    onProgress: (message: string) => ctx.ui.setStatus("ocr", message),
+    exec: (command, args, options) => pi.exec(command, args, options),
+    stream: spawnCollect,
   };
 }
 
-async function commandContext(
+function actionContext(
   pi: ExtensionAPI,
-  ctx: ExtensionCommandContext,
-): Promise<ActionContext> {
+  ctx: { cwd: string; ui: ActionContext["ui"] },
+  signal?: AbortSignal,
+): ActionContext {
   return {
-    host: pi,
+    host: streamHost(pi),
     cwd: ctx.cwd,
     ui: ctx.ui,
-    onProgress: (message: string) => ctx.ui.setStatus("ocr", message),
+    ...(signal !== undefined ? { signal } : {}),
+    onProgress: (message: string) => ctx.ui?.setStatus("ocr", message),
   };
 }
+
+const progressTo = (
+  pi: ExtensionAPI,
+  ctx: ExtensionToolContext,
+  signal: AbortSignal | undefined,
+): ActionContext => actionContext(pi, ctx, signal);
+
+const commandContext = (pi: ExtensionAPI, ctx: ExtensionCommandContext): ActionContext =>
+  actionContext(pi, ctx);
 
 function emit(pi: ExtensionAPI, text: string, details: Record<string, unknown> = {}): void {
   pi.sendMessage(
@@ -136,7 +144,8 @@ async function ensureToolchain(
       ctx.ui.setStatus("ocr", undefined);
     }
     ocr = await probeOcr(pi, ctx.cwd);
-    if (!ocr.available) return `Install finished but \`ocr\` still cannot run: ${ocr.message ?? "unknown error"}. ${INSTALL_HINT}`;
+    if (!ocr.available)
+      return `Install finished but \`ocr\` still cannot run: ${ocr.message ?? "unknown error"}. ${INSTALL_HINT}`;
   }
 
   if (needGit) {
@@ -165,24 +174,40 @@ const Effort = Type.Optional(
 
 const ReviewSchema = Type.Object({
   from: Type.Optional(Type.String({ description: "Base ref, e.g. main or origin/main." })),
-  to: Type.Optional(Type.String({ description: "Head ref; defaults to the working tree, or HEAD with from." })),
-  commit: Type.Optional(Type.String({ description: "Review one commit against its parent, e.g. HEAD~1 or a SHA." })),
-  background: Type.Optional(Type.String({ description: "Business/requirement context for the review." })),
-  backgroundFile: Type.Optional(Type.String({ description: "File containing business context (-b equivalent)." })),
+  to: Type.Optional(
+    Type.String({ description: "Head ref; defaults to the working tree, or HEAD with from." }),
+  ),
+  commit: Type.Optional(
+    Type.String({ description: "Review one commit against its parent, e.g. HEAD~1 or a SHA." }),
+  ),
+  background: Type.Optional(
+    Type.String({ description: "Business/requirement context for the review." }),
+  ),
+  backgroundFile: Type.Optional(
+    Type.String({ description: "File containing business context (-b equivalent)." }),
+  ),
   repo: Type.Optional(Type.String({ description: "Repository root (defaults to cwd)." })),
-  concurrency: Type.Optional(Type.Number({ description: "Max concurrent review subtasks (1-64)." })),
+  concurrency: Type.Optional(
+    Type.Number({ description: "Max concurrent review subtasks (1-64)." }),
+  ),
   timeout: Type.Optional(Type.Number({ description: "Per-run ocr timeout in minutes (1-1440)." })),
   effort: Effort,
   model: Type.Optional(Type.String({ description: "Override the ocr model for this run." })),
   provider: Type.Optional(Type.String({ description: "Override the ocr provider for this run." })),
   exclude: Type.Optional(Type.String({ description: "Comma-separated gitignore-style excludes." })),
   resume: Type.Optional(Type.String({ description: "Resume a previous ocr session id." })),
-  rule: Type.Optional(Type.String({ description: "Path to a rule JSON file (highest precedence)." })),
-  analysis: Type.Optional(Type.Boolean({ description: "Add behaviour/impact/maintainer-decision analysis." })),
+  rule: Type.Optional(
+    Type.String({ description: "Path to a rule JSON file (highest precedence)." }),
+  ),
+  analysis: Type.Optional(
+    Type.Boolean({ description: "Add behaviour/impact/maintainer-decision analysis." }),
+  ),
   preview: Type.Optional(Type.Boolean({ description: "List reviewable files only; no LLM call." })),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
-  interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator after the review." })),
+  interactive: Type.Optional(
+    Type.Boolean({ description: "Open the findings navigator after the review." }),
+  ),
 });
 
 const DelegateSchema = Type.Object({
@@ -198,7 +223,9 @@ const DelegateSchema = Type.Object({
 });
 
 const ScanSchema = Type.Object({
-  path: Type.Optional(Type.String({ description: "Comma-separated repo-relative files/directories to scan." })),
+  path: Type.Optional(
+    Type.String({ description: "Comma-separated repo-relative files/directories to scan." }),
+  ),
   repo: Type.Optional(Type.String({ description: "Repository root." })),
   background: Type.Optional(Type.String({ description: "Requirement/business context." })),
   concurrency: Type.Optional(Type.Number({ description: "Max concurrent scan subtasks (1-64)." })),
@@ -208,7 +235,9 @@ const ScanSchema = Type.Object({
   exclude: Type.Optional(Type.String({ description: "Comma-separated excludes." })),
   resume: Type.Optional(Type.String({ description: "Resume a previous scan session id." })),
   rule: Type.Optional(Type.String({ description: "Rule file path." })),
-  preview: Type.Optional(Type.Boolean({ description: "List files that would be scanned; no LLM call." })),
+  preview: Type.Optional(
+    Type.Boolean({ description: "List files that would be scanned; no LLM call." }),
+  ),
   noPlan: Type.Optional(Type.Boolean({ description: "Skip the per-file PLAN_TASK pre-pass." })),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
@@ -223,10 +252,14 @@ const FixSchema = Type.Object({
   repo: Type.Optional(Type.String({ description: "Repository root." })),
   exclude: Type.Optional(Type.String({ description: "Comma-separated excludes." })),
   rule: Type.Optional(Type.String({ description: "Rule file path." })),
-  path: Type.Optional(Type.String({ description: "Scan these files instead of reviewing a diff." })),
+  path: Type.Optional(
+    Type.String({ description: "Scan these files instead of reviewing a diff." }),
+  ),
   scan: Type.Optional(Type.Boolean({ description: "Use a full-file scan as the finding source." })),
   confidence: Confidence,
-  includeLowConfidence: Type.Optional(Type.Boolean({ description: "Also apply medium/low findings (default false)." })),
+  includeLowConfidence: Type.Optional(
+    Type.Boolean({ description: "Also apply medium/low findings (default false)." }),
+  ),
   dryRun: Type.Optional(Type.Boolean({ description: "Report edits without writing files." })),
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
   interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator." })),
@@ -248,14 +281,26 @@ const LoopSchema = Type.Object({
   path: Type.Optional(Type.String({ description: "Scan target when mode=scan." })),
   effort: Effort,
   maxRounds: Type.Optional(Type.Number({ description: "Maximum rounds 1-5 (default 3)." })),
-  stopOnClean: Type.Optional(Type.Boolean({ description: "Stop as soon as a round is clean (default true)." })),
-  includeLowConfidence: Type.Optional(Type.Boolean({ description: "Also fix medium/low findings." })),
+  stopOnClean: Type.Optional(
+    Type.Boolean({ description: "Stop as soon as a round is clean (default true)." }),
+  ),
+  includeLowConfidence: Type.Optional(
+    Type.Boolean({ description: "Also fix medium/low findings." }),
+  ),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the final JSON result at this path." })),
-  interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator at the end." })),
+  interactive: Type.Optional(
+    Type.Boolean({ description: "Open the findings navigator at the end." }),
+  ),
 });
 
 const ViewerSchema = Type.Object({
+  action: Type.Optional(
+    Type.Union([Type.Literal("start"), Type.Literal("stop")], {
+      description:
+        "start (default) launches the viewer, or reuses the one already bound to `addr`; stop terminates the viewer this tool started.",
+    }),
+  ),
   addr: Type.Optional(Type.String({ description: "Listen address, e.g. localhost:5483." })),
   open: Type.Optional(
     Type.Union([Type.Literal("auto"), Type.Literal("always"), Type.Literal("never")], {
@@ -266,22 +311,29 @@ const ViewerSchema = Type.Object({
 
 const ConfigSchema = Type.Object({
   action: Type.Optional(
-    Type.Union([Type.Literal("show"), Type.Literal("set"), Type.Literal("unset"), Type.Literal("test")], {
-      description: "show config (redacted), set a key, unset a key, or run `ocr llm test`.",
-    }),
+    Type.Union(
+      [Type.Literal("show"), Type.Literal("set"), Type.Literal("unset"), Type.Literal("test")],
+      {
+        description: "show config (redacted), set a key, unset a key, or run `ocr llm test`.",
+      },
+    ),
   ),
-  key: Type.Optional(Type.String({ description: "Config key, e.g. provider, model, providers.openai.url." })),
+  key: Type.Optional(
+    Type.String({ description: "Config key, e.g. provider, model, providers.openai.url." }),
+  ),
   value: Type.Optional(Type.String({ description: "Value for the key." })),
-  reveal: Type.Optional(Type.Boolean({ description: "Show secrets unredacted (show action)." })),
 });
 
 const RulesSchema = Type.Object({
   action: Type.Optional(
     Type.Union([Type.Literal("check"), Type.Literal("scaffold")], {
-      description: "check = show effective rules; scaffold = create/update .opencodereview/rule.json.",
+      description:
+        "check = show effective rules; scaffold = create/update .opencodereview/rule.json.",
     }),
   ),
-  paths: Type.Optional(Type.Array(Type.String(), { description: "Files to resolve rules for (check)." })),
+  paths: Type.Optional(
+    Type.Array(Type.String(), { description: "Files to resolve rules for (check)." }),
+  ),
   repo: Type.Optional(Type.String({ description: "Repository root." })),
   rule: Type.Optional(Type.String({ description: "Explicit rule file (highest precedence)." })),
   scope: Type.Optional(
@@ -289,15 +341,21 @@ const RulesSchema = Type.Object({
       description: "Where scaffold writes the rule file.",
     }),
   ),
-  overwrite: Type.Optional(Type.Boolean({ description: "Replace an existing rule file when scaffolding." })),
+  overwrite: Type.Optional(
+    Type.Boolean({ description: "Replace an existing rule file when scaffolding." }),
+  ),
 });
 
 const PrSchema = Type.Object({
   ref: Type.String({ description: "PR/MR number or URL." }),
-  post: Type.Optional(Type.Boolean({ description: "Post the review after an explicit confirmation dialog." })),
+  post: Type.Optional(
+    Type.Boolean({ description: "Post the review after an explicit confirmation dialog." }),
+  ),
   confidence: Confidence,
   effort: Effort,
-  background: Type.Optional(Type.String({ description: "Extra context added to the PR title/body." })),
+  background: Type.Optional(
+    Type.String({ description: "Extra context added to the PR title/body." }),
+  ),
   repo: Type.Optional(Type.String({ description: "Repository root." })),
   interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator." })),
 });
@@ -317,6 +375,20 @@ type PrArgs = Static<typeof PrSchema>;
 /* -------------------------------------------------------------------------- */
 
 export default function openCodeReviewExtension(pi: ExtensionAPI): void {
+  /**
+   * Viewers this session started or adopted. `ocr viewer` is spawned detached
+   * and has no idle timeout, so quitting pi is the only chance to end it.
+   */
+  const trackedViewers = new Set<string>();
+
+  pi.on("session_shutdown", async (event) => {
+    // Replacement flows (reload/new/resume/fork) leave the viewer for the next
+    // instance to reuse; only a real exit would orphan it.
+    if (event.reason !== "quit") return;
+    await Promise.all([...trackedViewers].map((addr) => stopViewer({ addr })));
+    trackedViewers.clear();
+  });
+
   /* ------------------------------- tools -------------------------------- */
 
   pi.registerTool({
@@ -328,7 +400,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as ReviewArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
       const outcome = await reviewAction(progressTo(pi, ctx, signal), {
         ...args,
         confidence: confidenceOf(args),
@@ -347,7 +420,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as DelegateArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
       const outcome = await delegateAction(progressTo(pi, ctx, signal), {
         ...args,
         confidence: confidenceOf(args),
@@ -366,7 +440,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as ScanArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
       const outcome = await scanAction(progressTo(pi, ctx, signal), {
         ...args,
         confidence: confidenceOf(args),
@@ -385,8 +460,12 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as FixArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await fixAction(progressTo(pi, ctx, signal), { ...args, confidence: confidenceOf(args) });
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      const outcome = await fixAction(progressTo(pi, ctx, signal), {
+        ...args,
+        confidence: confidenceOf(args),
+      });
       ctx.ui.setStatus("ocr", undefined);
       return result(outcome.text, outcome.details, outcome.isError);
     },
@@ -401,8 +480,12 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as LoopArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await loopAction(progressTo(pi, ctx, signal), { ...args, confidence: confidenceOf(args) });
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      const outcome = await loopAction(progressTo(pi, ctx, signal), {
+        ...args,
+        confidence: confidenceOf(args),
+      });
       ctx.ui.setStatus("ocr", undefined);
       return result(outcome.text, outcome.details, outcome.isError);
     },
@@ -412,13 +495,21 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     name: "ocr_viewer",
     label: "Open Code Review (viewer)",
     description:
-      "Start `ocr viewer` (session-history WebUI) detached and return its local URL, PID and log path.",
+      'Start `ocr viewer` (session-history WebUI) detached and return its local URL, PID and log path. A repeat call reuses the running viewer; action "stop" ends it.',
     parameters: ViewerSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const args = params as ViewerArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      const action = args.action ?? "start";
+      const addr = args.addr ?? DEFAULT_VIEWER_ADDR;
       const outcome = await viewerAction({ host: pi, cwd: ctx.cwd, ui: ctx.ui }, args);
+      // Track the address only once the viewer really started (or really stopped).
+      if (!outcome.isError) {
+        if (action === "start") trackedViewers.add(addr);
+        else trackedViewers.delete(addr);
+      }
       return result(outcome.text, outcome.details, outcome.isError);
     },
   });
@@ -445,7 +536,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const args = params as RulesArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
       const outcome = await rulesAction({ host: pi, cwd: ctx.cwd, ui: ctx.ui }, args);
       return result(outcome.text, outcome.details, outcome.isError);
     },
@@ -460,7 +552,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const args = params as PrArgs;
       const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available) return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      if (!probe.available)
+        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
       const outcome = await prAction(progressTo(pi, ctx, signal), {
         ...args,
         confidence: confidenceOf(args),
@@ -474,24 +567,27 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
 
   const usage: Record<string, string> = {
     review:
-      "/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort low|medium|high] [--confidence high|all] [--preview] [--interactive]",
+      "/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort low|medium|high] [--confidence high|all] [--progress off|phases|detail] [--preview] [--interactive]",
     delegate: "/ocr-review-delegate [--from ref] [--to ref] [-c sha] [--confidence high|all]",
-    scan: "/ocr-scan [--path a,b] [--repo dir] [--confidence high|all] [--preview] [--interactive]",
-    fix: "/ocr-fix [scope flags] [--path a,b] [--scan] [--include-low-confidence] [--dry-run] [--interactive]",
-    loop: "/ocr-loop [scope flags] [--max-rounds 1..5] [--no-stop-on-clean] [--interactive]",
+    scan: "/ocr-scan [--path a,b] [--repo dir] [--batch none|by-language|by-directory] [--confidence high|all] [--progress off|phases|detail] [--preview] [--interactive]",
+    fix: "/ocr-fix [scope flags] [--path a,b] [--scan] [--include-low-confidence] [--dry-run] [--progress off|phases|detail] [--interactive]",
+    loop: "/ocr-loop [scope flags] [--max-rounds 1..5] [--no-stop-on-clean] [--progress off|phases|detail] [--interactive]",
     config: "/ocr-config [show|set|unset|test] [key] [value] [--reveal]",
     rules: "/ocr-rules [check <paths…>|scaffold] [--scope project|global] [--overwrite]",
-    viewer: "/ocr-viewer [--addr host:port] [--open auto|always|never]",
+    viewer: "/ocr-viewer [--addr host:port] [--open auto|always|never] [--stop]",
     pr: "/ocr-pr <number|url> [--post] [--confidence high|all] [--effort low|medium|high]",
   };
 
   function withHelp(table: FlagTable): FlagTable {
-    return { ...table, "--help": { key: "help", type: "boolean" }, "-h": { key: "help", type: "boolean" } };
+    return {
+      ...table,
+      "--help": { key: "help", type: "boolean" },
+      "-h": { key: "help", type: "boolean" },
+    };
   }
 
   async function dispatchCommand(
     name: string,
-    table: FlagTable,
     parsed: ParsedFlags,
     ctx: ExtensionCommandContext,
   ): Promise<void> {
@@ -500,7 +596,17 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       return;
     }
     if (parsed.errors.length > 0) {
-      emit(pi, [`**Invalid arguments:**`, ...parsed.errors.map((e) => `- ${e}`), "", "```", usage[name] ?? "", "```"].join("\n"));
+      emit(
+        pi,
+        [
+          `**Invalid arguments:**`,
+          ...parsed.errors.map((e) => `- ${e}`),
+          "",
+          "```",
+          usage[name] ?? "",
+          "```",
+        ].join("\n"),
+      );
       return;
     }
     const needsGit = name !== "config" && name !== "rules" && name !== "viewer";
@@ -510,12 +616,22 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       emit(pi, blocked);
       return;
     }
-    const mctx = await commandContext(pi, ctx);
+    const mctx = commandContext(pi, ctx);
     const flags = parsed.flags;
+    const longRunning =
+      (name === "review" ||
+        name === "scan" ||
+        name === "fix" ||
+        name === "loop" ||
+        name === "pr") &&
+      !boolFlag(flags, "preview");
+    if (longRunning) {
+      ctx.ui.notify("Open Code Review started; this can take a few minutes.", "info");
+    }
     const interactive = boolFlag(flags, "interactive") && !boolFlag(flags, "noInteractive");
     const confidence: ConfidenceFilter = boolFlag(flags, "confidenceAll")
       ? "all"
-      : (stringFlag(flags, "confidence") as ConfidenceFilter | undefined) ?? "high";
+      : ((stringFlag(flags, "confidence") as ConfidenceFilter | undefined) ?? "high");
     const backgroundFromPositionals = parsed.positionals.join(" ").trim();
 
     let outcome;
@@ -534,7 +650,9 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       case "delegate": {
         outcome = await delegateAction(mctx, {
           ...delegateParamsFrom(flags),
-          ...(backgroundFromPositionals.length > 0 ? { background: backgroundFromPositionals } : {}),
+          ...(backgroundFromPositionals.length > 0 && stringFlag(flags, "background") === undefined
+            ? { background: backgroundFromPositionals }
+            : {}),
           confidence,
         });
         break;
@@ -569,8 +687,10 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
           ...reviewParamsFrom(flags),
           ...(stringFlag(flags, "path") !== undefined ? { path: stringFlag(flags, "path") } : {}),
           ...(mode === "scan" || mode === "review" ? { mode } : {}),
-          ...(numberFlag(flags, "maxRounds") !== undefined ? { maxRounds: numberFlag(flags, "maxRounds") } : {}),
-          stopOnClean: !boolFlag(flags, "stopOnClean"),
+          ...(numberFlag(flags, "maxRounds") !== undefined
+            ? { maxRounds: numberFlag(flags, "maxRounds") }
+            : {}),
+          stopOnClean: !boolFlag(flags, "noStopOnClean"),
           ...(boolFlag(flags, "confidenceAll") ? { includeLowConfidence: true } : {}),
           confidence,
           interactive,
@@ -597,11 +717,22 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       }
       case "rules": {
         const positional = parsed.positionals;
-        const action = (stringFlag(flags, "action") ?? positional[0]) as "check" | "scaffold" | undefined;
+        const action = (stringFlag(flags, "action") ?? positional[0]) as
+          | "check"
+          | "scaffold"
+          | undefined;
         const pathFlag = stringFlag(flags, "path");
-        const paths = pathFlag !== undefined
-          ? pathFlag.split(",").map((p) => p.trim()).filter(Boolean)
-          : positional.slice(action === "check" ? 1 : 0).flatMap((p) => p.split(",")).map((p) => p.trim()).filter(Boolean);
+        const paths =
+          pathFlag !== undefined
+            ? pathFlag
+                .split(",")
+                .map((p) => p.trim())
+                .filter(Boolean)
+            : positional
+                .slice(action === "check" ? 1 : 0)
+                .flatMap((p) => p.split(","))
+                .map((p) => p.trim())
+                .filter(Boolean);
         for (const path of paths) assertSafePath("path", path);
         const scope = stringFlag(flags, "scope");
         outcome = await rulesAction(mctx, {
@@ -616,10 +747,17 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       }
       case "viewer": {
         const open = stringFlag(flags, "open");
+        const stop = boolFlag(flags, "stop");
+        const addr = stringFlag(flags, "addr") ?? DEFAULT_VIEWER_ADDR;
         outcome = await viewerAction(mctx, {
+          action: stop ? "stop" : "start",
           ...(stringFlag(flags, "addr") !== undefined ? { addr: stringFlag(flags, "addr") } : {}),
           ...(open === "auto" || open === "always" || open === "never" ? { open } : {}),
         });
+        if (!outcome.isError) {
+          if (stop) trackedViewers.delete(addr);
+          else trackedViewers.add(addr);
+        }
         break;
       }
       case "pr": {
@@ -629,11 +767,15 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
           break;
         }
         assertSafePath("PR/MR", ref);
+        const effort = stringFlag(flags, "effort");
+        const extraContext = parsed.positionals.slice(1).join(" ").trim();
+        const background = stringFlag(flags, "background") ?? extraContext;
         outcome = await prAction(mctx, {
           ref,
           post: boolFlag(flags, "post"),
           confidence,
-          ...(backgroundFromPositionals.length > 1 ? { background: parsed.positionals.slice(1).join(" ") } : {}),
+          ...(effort === "low" || effort === "medium" || effort === "high" ? { effort } : {}),
+          ...(background.length > 0 ? { background } : {}),
           ...(stringFlag(flags, "repo") !== undefined ? { repo: stringFlag(flags, "repo") } : {}),
           interactive,
         });
@@ -647,10 +789,24 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     emit(pi, outcome.text, outcome.details);
   }
 
+  /**
+   * Argument validation runs outside the actions' own error handling, so a bad
+   * `--path`/`--from` would otherwise reject the command handler with a raw error.
+   */
+  async function runSafely(ctx: ExtensionCommandContext, run: () => Promise<void>): Promise<void> {
+    try {
+      await run();
+    } catch (error) {
+      ctx.ui.notify(`OCR: ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
+  }
+
   function runCommand(name: string, table: FlagTable) {
     return async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      const parsed = parseFlags(tokenize(args), withHelp(table));
-      await dispatchCommand(name, table, parsed, ctx);
+      const tokenErrors: string[] = [];
+      const parsed = parseFlags(tokenize(args, tokenErrors), withHelp(table));
+      parsed.errors.unshift(...tokenErrors);
+      await runSafely(ctx, () => dispatchCommand(name, parsed, ctx));
     };
   }
 
@@ -680,30 +836,35 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
         );
         return;
       }
-      const known = ["review", "scan", "fix", "loop", "config", "rules", "viewer", "pr", "delegate"];
+      const TABLES: Record<string, FlagTable> = {
+        review: REVIEW_FLAGS,
+        scan: SCAN_FLAGS,
+        fix: FIX_FLAGS,
+        loop: LOOP_FLAGS,
+        config: CONFIG_FLAGS,
+        rules: RULES_FLAGS,
+        viewer: VIEWER_FLAGS,
+        pr: PR_FLAGS,
+        delegate: DELEGATE_FLAGS,
+      };
+
+      const known = [
+        "review",
+        "scan",
+        "fix",
+        "loop",
+        "config",
+        "rules",
+        "viewer",
+        "pr",
+        "delegate",
+      ];
       const first = tokens[0] ?? "";
       const sub = known.includes(first) ? first : inferSubcommand(args);
       const restTokens = known.includes(first) ? tokens.slice(1) : tokens;
-      const table =
-        sub === "scan"
-          ? SCAN_FLAGS
-          : sub === "fix"
-            ? FIX_FLAGS
-            : sub === "loop"
-              ? LOOP_FLAGS
-              : sub === "config"
-                ? CONFIG_FLAGS
-                : sub === "rules"
-                  ? RULES_FLAGS
-                  : sub === "viewer"
-                    ? VIEWER_FLAGS
-                    : sub === "pr"
-                      ? PR_FLAGS
-                      : sub === "delegate"
-                        ? DELEGATE_FLAGS
-                        : REVIEW_FLAGS;
+      const table = TABLES[sub] ?? REVIEW_FLAGS;
       const parsed = parseFlags(restTokens, withHelp(table));
-      await dispatchCommand(sub, table, parsed, ctx);
+      await runSafely(ctx, () => dispatchCommand(sub, parsed, ctx));
     },
   });
 
@@ -770,6 +931,7 @@ function reviewParamsFrom(flags: ParsedFlags["flags"]): ReviewParams {
   const concurrency = numberFlag(flags, "concurrency");
   const timeout = numberFlag(flags, "timeout");
   return {
+    progress: detailFlag(flags) ?? "phases",
     ...(from !== undefined ? { from } : {}),
     ...(to !== undefined ? { to } : {}),
     ...(commit !== undefined ? { commit } : {}),
@@ -823,7 +985,9 @@ function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
   const provider = stringFlag(flags, "provider");
   const concurrency = numberFlag(flags, "concurrency");
   const timeout = numberFlag(flags, "timeout");
+  const batch = stringFlag(flags, "batch");
   return {
+    progress: detailFlag(flags) ?? "phases",
     ...(path !== undefined ? { path } : {}),
     ...(repo !== undefined ? { repo } : {}),
     ...(background !== undefined ? { background } : {}),
@@ -836,6 +1000,7 @@ function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(boolFlag(flags, "preview") ? { preview: true } : {}),
+    ...(batch === "none" || batch === "by-language" || batch === "by-directory" ? { batch } : {}),
     ...(boolFlag(flags, "noPlan") ? { noPlan: true } : {}),
   };
 }

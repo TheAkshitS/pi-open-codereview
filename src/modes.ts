@@ -7,11 +7,11 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   DEFAULT_QUICK_TIMEOUT_MS,
   buildConfigSetArgs,
@@ -36,6 +36,8 @@ import {
   type ReviewParams,
   type ScanParams,
 } from "./cli.ts";
+import { spawnCollect } from "./spawn.ts";
+import { createProgressSink, type ProgressDetail, type ProgressSink } from "./progress.ts";
 import {
   OcrError,
   type ConfidenceFilter,
@@ -55,6 +57,16 @@ export interface ModeContext {
   cwd: string;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
+}
+
+/** Status sink for ocr's stderr stream; undefined when progress is off or unsupported. */
+function progressSinkFor(
+  mctx: ModeContext,
+  detail: ProgressDetail | undefined,
+  prefix: string,
+): ProgressSink | undefined {
+  if (detail === undefined || detail === "off" || mctx.onProgress === undefined) return undefined;
+  return createProgressSink(mctx.onProgress, { detail, prefix });
 }
 
 export interface ReviewOutcome {
@@ -115,17 +127,21 @@ export async function performReview(
   params: ReviewParams,
   opts: ReviewRunOptions = {},
 ): Promise<ReviewOutcome> {
+  const sink = progressSinkFor(mctx, params.progress, "ocr review: ");
+  const onStderrLine = sink === undefined ? undefined : (line: string): void => sink.push(line);
   mctx.onProgress?.("ocr review: resolving diff and reviewable files…");
   const run: JsonRun = await runOcrJson(
     mctx.host,
-    (outputFile) => buildReviewArgs(params, outputFile),
+    (outputFile, audience) => buildReviewArgs(params, outputFile, audience),
     {
       cwd: mctx.cwd,
       signal: mctx.signal,
       timeoutMs: opts.timeoutMs ?? LLM_TIMEOUT_MS,
       ...(params.output !== undefined ? { output: params.output } : {}),
+      onStderrLine,
     },
   );
+  sink?.flush();
 
   if (run.json === undefined) {
     if (!run.result.ok) throw failureFromRun(run.result, "ocr review");
@@ -158,17 +174,21 @@ export async function performScan(
   params: ScanParams,
   opts: ReviewRunOptions = {},
 ): Promise<ReviewOutcome> {
+  const sink = progressSinkFor(mctx, params.progress, "ocr scan: ");
+  const onStderrLine = sink === undefined ? undefined : (line: string): void => sink.push(line);
   mctx.onProgress?.("ocr scan: discovering files…");
   const run = await runOcrJson(
     mctx.host,
-    (outputFile) => buildScanArgs(params, outputFile),
+    (outputFile, audience) => buildScanArgs(params, outputFile, audience),
     {
       cwd: mctx.cwd,
       signal: mctx.signal,
       timeoutMs: opts.timeoutMs ?? LLM_TIMEOUT_MS,
       ...(params.output !== undefined ? { output: params.output } : {}),
+      onStderrLine,
     },
   );
+  sink?.flush();
 
   if (run.json === undefined) {
     if (!run.result.ok) throw failureFromRun(run.result, "ocr scan");
@@ -272,11 +292,22 @@ async function gatherDiff(
     return limitDiff(result, args);
   }
   const tracked = await runGit(mctx, ["diff", "--no-color", "HEAD", "--", ...paths]);
-  const untracked = await runGit(mctx, ["ls-files", "--others", "--exclude-standard", "--", ...paths]);
+  const untracked = await runGit(mctx, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "--",
+    ...paths,
+  ]);
   let diff = tracked.stdout;
-  for (const file of untracked.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+  for (const file of untracked.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)) {
     try {
-      const content = await readFile(join(cwd, file), "utf8");
+      const path = join(cwd, file);
+      if ((await stat(path)).size > MAX_DELEGATE_DIFF_BYTES) continue;
+      const content = await readFile(path, "utf8");
       diff += `\ndiff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n`;
       diff += content
         .split("\n")
@@ -294,15 +325,21 @@ function limitDiff(
   result: RunResult,
   args: readonly string[],
 ): { diff: string; truncated: boolean; command: string[] } {
-  if (!result.ok && result.stderr.trim().length > 0) {
+  if (!result.ok) {
     throw failureFromRun(result, "git diff");
   }
   const bytes = Buffer.byteLength(result.stdout, "utf8");
   if (bytes <= MAX_DELEGATE_DIFF_BYTES) {
     return { diff: result.stdout, truncated: false, command: ["git", ...args] };
   }
-  const slice = Buffer.from(result.stdout, "utf8").subarray(0, MAX_DELEGATE_DIFF_BYTES).toString("utf8");
-  return { diff: `${slice}\n…[diff truncated at ${MAX_DELEGATE_DIFF_BYTES} bytes]`, truncated: true, command: ["git", ...args] };
+  const slice = Buffer.from(result.stdout, "utf8")
+    .subarray(0, MAX_DELEGATE_DIFF_BYTES)
+    .toString("utf8");
+  return {
+    diff: `${slice}\n…[diff truncated at ${MAX_DELEGATE_DIFF_BYTES} bytes]`,
+    truncated: true,
+    command: ["git", ...args],
+  };
 }
 
 async function runGit(mctx: ModeContext, args: readonly string[]): Promise<RunResult> {
@@ -356,7 +393,9 @@ export async function buildDelegatePacket(
   const diff = await gatherDiff(mctx, params, paths);
 
   return {
-    mode: preview.mode ?? (params.commit !== undefined ? "commit" : params.from !== undefined ? "range" : "workspace"),
+    mode:
+      preview.mode ??
+      (params.commit !== undefined ? "commit" : params.from !== undefined ? "range" : "workspace"),
     ...(preview.repository !== undefined ? { repository: preview.repository } : {}),
     files: preview.files,
     rules,
@@ -385,9 +424,10 @@ export async function fetchRuleGroups(
     commands.push([ocrBin(), ...result.args]);
     if (!result.ok) throw failureFromRun(result, "ocr delegate rule");
     const payload = parseJsonLoose(result.stdout);
-    const record = typeof payload === "object" && payload !== null && !Array.isArray(payload)
-      ? (payload as Record<string, JsonValue>)
-      : {};
+    const record =
+      typeof payload === "object" && payload !== null && !Array.isArray(payload)
+        ? (payload as Record<string, JsonValue>)
+        : {};
     const rawGroups = Array.isArray(record["groups"]) ? record["groups"] : [];
     for (const item of rawGroups) {
       if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
@@ -425,7 +465,8 @@ export function mergeRuleGroups(groups: readonly RuleGroup[]): MergedRules[] {
       if (!existing.files.includes(file)) existing.files.push(file);
     }
     if (!existing.sources.includes(group.source)) existing.sources.push(group.source);
-    if (group.pattern && !existing.patterns.includes(group.pattern)) existing.patterns.push(group.pattern);
+    if (group.pattern && !existing.patterns.includes(group.pattern))
+      existing.patterns.push(group.pattern);
   }
   return [...byRule.values()];
 }
@@ -434,7 +475,10 @@ export function renderRuleGroups(rules: readonly MergedRules[]): string {
   if (rules.length === 0) return "_No review rules resolved._";
   return rules
     .map((entry, index) => {
-      const files = entry.files.length <= 8 ? entry.files.join(", ") : `${entry.files.slice(0, 8).join(", ")} … (+${String(entry.files.length - 8)})`;
+      const files =
+        entry.files.length <= 8
+          ? entry.files.join(", ")
+          : `${entry.files.slice(0, 8).join(", ")} … (+${String(entry.files.length - 8)})`;
       return [
         `#### Rule ${String(index + 1)} (${entry.sources.join(", ") || "unknown"} · ${entry.patterns.join(", ") || "n/a"})`,
         `Applies to: ${files}`,
@@ -447,7 +491,9 @@ export function renderRuleGroups(rules: readonly MergedRules[]): string {
 
 /** Build the prompt handed to pi's active model in delegation mode. */
 export function renderDelegatePrompt(packet: DelegatePacket, confidence: ConfidenceFilter): string {
-  const fileList = packet.files.map((f) => `- ${f.path} (${f.status}, +${String(f.insertions)}/−${String(f.deletions)})`);
+  const fileList = packet.files.map(
+    (f) => `- ${f.path} (${f.status}, +${String(f.insertions)}/−${String(f.deletions)})`,
+  );
   return [
     "# Delegated code review (Open Code Review context, pi model)",
     "",
@@ -495,10 +541,12 @@ export interface FixReport {
   dryRun: boolean;
 }
 
-function workspacePath(cwd: string, rel: string): string | undefined {
+/** Resolve a repo-relative path, refusing anything outside the workspace. */
+export function workspacePath(cwd: string, rel: string): string | undefined {
   if (isAbsolute(rel)) return undefined;
-  const abs = resolve(cwd, rel);
-  if (abs !== cwd && !abs.startsWith(`${cwd}${sep}`)) return undefined;
+  const root = resolve(cwd);
+  const abs = resolve(root, rel);
+  if (abs !== root && !abs.startsWith(`${root}${sep}`)) return undefined;
   return abs;
 }
 
@@ -517,6 +565,8 @@ export function locateBlock(
   if (content.includes("\r\n")) candidates.push(normalized.replace(/\n/g, "\r\n"));
 
   for (const candidate of candidates) {
+    // An empty block would match at index 0 forever.
+    if (candidate.length === 0) continue;
     let index = content.indexOf(candidate);
     if (index < 0) continue;
     const matches: number[] = [];
@@ -533,7 +583,7 @@ export function locateBlock(
 
 /** Apply findings that carry both `existing_code` and `suggestion_code`. */
 export async function applyFixes(
-  mctx: ModeContext,
+  mctx: { cwd: string },
   findings: readonly Finding[],
   opts: { confidence?: ConfidenceFilter; dryRun?: boolean } = {},
 ): Promise<FixReport> {
@@ -602,7 +652,10 @@ export async function applyFixes(
         });
         continue;
       }
-      content = content.slice(0, located.index) + finding.suggestionCode + content.slice(located.index + located.length);
+      content =
+        content.slice(0, located.index) +
+        finding.suggestionCode +
+        content.slice(located.index + located.length);
       applied.push({ finding, status: "applied" });
       changed = true;
     }
@@ -634,7 +687,10 @@ export interface FindingDelta {
   persisting: Finding[];
 }
 
-export function diffFindings(previous: readonly Finding[], current: readonly Finding[]): FindingDelta {
+export function diffFindings(
+  previous: readonly Finding[],
+  current: readonly Finding[],
+): FindingDelta {
   const prev = new Map(previous.map((f) => [fingerprintFinding(f), f]));
   const next = new Map(current.map((f) => [fingerprintFinding(f), f]));
   const resolved = [...prev.entries()].filter(([key]) => !next.has(key)).map(([, f]) => f);
@@ -649,6 +705,7 @@ export function loopDecision(input: {
   remaining: number;
   fixable: number;
   stopOnClean?: boolean;
+  applied: number;
 }): { stop: boolean; reason: string } {
   if (input.remaining === 0) {
     if (input.stopOnClean !== false) return { stop: true, reason: "clean" };
@@ -658,6 +715,7 @@ export function loopDecision(input: {
       : { stop: false, reason: "clean (stopOnClean disabled)" };
   }
   if (input.fixable === 0) return { stop: true, reason: "no fixable findings" };
+  if (input.applied === 0) return { stop: true, reason: "no fixes were applied" };
   if (input.round >= input.maxRounds) return { stop: true, reason: "max rounds reached" };
   return { stop: false, reason: "continue" };
 }
@@ -733,6 +791,7 @@ export async function runLoopMode(mctx: ModeContext, params: LoopParams): Promis
       maxRounds,
       remaining: current.length - report.applied.length,
       fixable,
+      applied: report.applied.length,
       stopOnClean: params.stopOnClean !== false,
     });
 
@@ -777,7 +836,8 @@ export async function runLoopMode(mctx: ModeContext, params: LoopParams): Promis
       note: verify.findings.length === 0 ? "verified clean" : "remaining findings",
     });
     if (verify.findings.length === 0) stoppedBecause = "verified clean";
-    else if (delta.introduced.length > 0) stoppedBecause = `${stoppedBecause} (${String(delta.introduced.length)} new finding(s) after fixes)`;
+    else if (delta.introduced.length > 0)
+      stoppedBecause = `${stoppedBecause} (${String(delta.introduced.length)} new finding(s) after fixes)`;
   }
 
   if (latest === undefined) throw new OcrError("exit", "Loop produced no review rounds.");
@@ -869,7 +929,8 @@ export function ocrConfigPath(home: string = homedir()): string {
   return join(home, ".opencodereview", "config.json");
 }
 
-const SECRET_RE = /(api[_-]?key|token|secret|password|auth[_-]?token|auth_header)/i;
+const SECRET_RE =
+  /(api[_-]?key|token|secret|passw(or)?d|credential|private[_-]?key|access[_-]?key|authorization|auth[_-]?header|auth[_-]?token|bearer|client[_-]?secret)/i;
 
 /** Recursively redact credential-looking keys before displaying config. */
 export function redactSecrets(value: JsonValue): JsonValue {
@@ -957,28 +1018,169 @@ export interface ViewerHandle {
   command: string[];
   exited: boolean;
   output: string;
+  /** True when a viewer already running on `addr` was returned instead of spawning. */
+  reused: boolean;
 }
+
+export interface ViewerStopResult {
+  stopped: boolean;
+  pid?: number;
+  url?: string;
+  message: string;
+}
+
+/** The address `ocr viewer` binds by default; also the key a viewer is tracked under. */
+export const DEFAULT_VIEWER_ADDR = "localhost:5483";
 
 function delay(ms: number): Promise<void> {
   return new Promise((done) => setTimeout(done, ms));
 }
 
+function viewerStatePath(addr: string): string {
+  const key = createHash("sha1").update(addr).digest("hex").slice(0, 16);
+  return join(tmpdir(), "pi-ocr-viewer", `${key}.json`);
+}
+
+interface ViewerRecord {
+  pid: number;
+  addr: string;
+  url?: string;
+  logFile?: string;
+  startedAt: number;
+}
+
+async function readViewerRecord(addr: string): Promise<ViewerRecord | undefined> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(viewerStatePath(addr), "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const record = parsed as Partial<ViewerRecord>;
+  if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) {
+    return undefined;
+  }
+  return {
+    pid: record.pid,
+    addr,
+    ...(typeof record.url === "string" ? { url: record.url } : {}),
+    ...(typeof record.logFile === "string" ? { logFile: record.logFile } : {}),
+    startedAt: typeof record.startedAt === "number" ? record.startedAt : 0,
+  };
+}
+
+async function writeViewerRecord(record: ViewerRecord): Promise<void> {
+  const path = viewerStatePath(record.addr);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify(record), "utf8");
+}
+
+async function clearViewerRecord(addr: string): Promise<void> {
+  await unlink(viewerStatePath(addr)).catch(() => undefined);
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Start `ocr viewer` detached.
+ * A tracked pid is only trusted while it still looks like `ocr viewer`: pids are
+ * recycled, and signalling a stranger would kill an unrelated process.
+ */
+async function isTrackedViewer(pid: number): Promise<boolean> {
+  if (process.platform === "win32") return true;
+  try {
+    const result = await spawnCollect("ps", ["-p", String(pid), "-o", "command="]);
+    if (result.code !== 0) return false;
+    const command = result.stdout.trim();
+    return command.includes("viewer") && command.includes(basename(ocrBin()));
+  } catch {
+    return false;
+  }
+}
+
+/** SIGTERM, then SIGKILL after 2s. Resolves true once the process is gone. */
+async function stopProcess(pid: number): Promise<boolean> {
+  if (!isProcessAlive(pid)) return true;
+  if (!(await isTrackedViewer(pid))) return true;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return !isProcessAlive(pid);
+  }
+  for (let i = 0; i < 20; i++) {
+    await delay(100);
+    if (!isProcessAlive(pid)) return true;
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    /* exited between the check and the signal */
+  }
+  await delay(150);
+  return !isProcessAlive(pid);
+}
+
+async function viewerResponds(url: string): Promise<boolean> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    return response.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Start `ocr viewer` detached, reusing the viewer already bound to `addr`.
  *
  * `pi.exec` only returns when a process exits, so a long-running web server
  * must be spawned directly. Arguments are still a structured array; no shell
  * is involved.
+ *
+ * A detached server is never reaped by anything — not by pi exiting, not by
+ * the ocr binary, which has no idle timeout. The child is therefore recorded
+ * in a tmpdir state file keyed by `addr` so a later call reuses it instead of
+ * leaking another one, and `stopViewer` can end it.
  */
 export async function launchViewer(opts: {
   cwd: string;
   addr?: string;
   open?: "auto" | "always" | "never";
 }): Promise<ViewerHandle> {
+  const addr = opts.addr ?? DEFAULT_VIEWER_ADDR;
   const args = buildViewerArgs({
     ...(opts.addr !== undefined ? { addr: opts.addr } : {}),
     open: opts.open ?? "never",
   });
+  const command = [ocrBin(), ...args];
+
+  const previous = await readViewerRecord(addr);
+  if (previous !== undefined) {
+    // The url is scraped from the viewer's output; fall back to the address it
+    // was started on instead of killing a healthy viewer that never printed it.
+    const url = previous.url ?? `http://${addr}`;
+    if (isProcessAlive(previous.pid) && (await viewerResponds(url))) {
+      return {
+        pid: previous.pid,
+        url,
+        logFile: previous.logFile ?? "",
+        command,
+        exited: false,
+        output: `Reusing the viewer already running on ${addr}.`,
+        reused: true,
+      };
+    }
+    // Dead pid, an unresponsive process, or an orphan still holding the port.
+    await stopProcess(previous.pid);
+    await clearViewerRecord(addr);
+  }
+
   const logFile = join(tmpdir(), `pi-ocr-viewer-${String(Date.now())}.log`);
   const fd = openSync(logFile, "a");
   let output = "";
@@ -1005,13 +1207,42 @@ export async function launchViewer(opts: {
   }
   output = output || (await readFile(logFile, "utf8").catch(() => ""));
   const url = /https?:\/\/[^\s"'`]+/.exec(output)?.[0];
+  if (!exited && child.pid !== undefined) {
+    await writeViewerRecord({
+      pid: child.pid,
+      addr,
+      ...(url !== undefined ? { url } : {}),
+      logFile,
+      startedAt: Date.now(),
+    });
+  }
   return {
     ...(child.pid !== undefined ? { pid: child.pid } : {}),
     ...(url !== undefined ? { url } : {}),
     logFile,
-    command: [ocrBin(), ...args],
+    command,
     exited,
     output: output.trim(),
+    reused: false,
+  };
+}
+
+/** Terminate the viewer tracked for `addr` and forget it. */
+export async function stopViewer(opts: { addr?: string } = {}): Promise<ViewerStopResult> {
+  const addr = opts.addr ?? DEFAULT_VIEWER_ADDR;
+  const record = await readViewerRecord(addr);
+  if (record === undefined) {
+    return { stopped: false, message: `No viewer is tracked for ${addr}.` };
+  }
+  const stopped = await stopProcess(record.pid);
+  if (stopped) await clearViewerRecord(addr);
+  return {
+    stopped,
+    pid: record.pid,
+    ...(record.url !== undefined ? { url: record.url } : {}),
+    message: stopped
+      ? `Stopped the viewer on ${addr} (pid ${String(record.pid)}).`
+      : `Viewer pid ${String(record.pid)} did not exit after SIGKILL.`,
   };
 }
 
@@ -1038,7 +1269,11 @@ export async function detectPrTool(
 ): Promise<{ tool?: PrTool; message?: string }> {
   for (const tool of ["gh", "glab"] as const) {
     try {
-      const result = await host.exec(tool, ["--version"], { cwd, timeout: 5000, maxBuffer: 1024 * 1024 });
+      const result = await host.exec(tool, ["--version"], {
+        cwd,
+        timeout: 5000,
+        maxBuffer: 1024 * 1024,
+      });
       if ((result.code ?? 0) === 0) return { tool };
     } catch {
       /* try the next tool */
@@ -1075,13 +1310,18 @@ export async function viewPr(
   tool?: PrTool,
 ): Promise<PrInfo> {
   const detected = tool !== undefined ? { tool } : await detectPrTool(host, cwd);
-  if (detected.tool === undefined) throw new OcrError("unsupported", detected.message ?? "No PR tool available.");
+  if (detected.tool === undefined)
+    throw new OcrError("unsupported", detected.message ?? "No PR tool available.");
   const chosen = detected.tool;
   const args =
     chosen === "gh"
       ? ["pr", "view", ref, "--json", "number,title,body,baseRefName,headRefName,url"]
       : ["mr", "view", ref, "--output", "json"];
-  const result = await host.exec(chosen, args, { cwd, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+  const result = await host.exec(chosen, args, {
+    cwd,
+    timeout: 60_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
   if ((result.code ?? 0) !== 0) {
     throw new OcrError(
       "exit",
@@ -1120,7 +1360,11 @@ export async function preparePrRefs(
       ? `+refs/pull/${String(pr.number)}/head:${localRef}`
       : `+refs/merge-requests/${String(pr.number)}/head:${localRef}`;
   const fetchArgs = ["fetch", "--no-tags", "origin", source];
-  const fetched = await host.exec("git", fetchArgs, { cwd, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
+  const fetched = await host.exec("git", fetchArgs, {
+    cwd,
+    timeout: 120_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
   const args = ["git", ...fetchArgs];
   if ((fetched.code ?? 0) !== 0) {
     throw new OcrError(
@@ -1225,20 +1469,27 @@ export async function postPrReview(
     body,
     comments: toInlineComments(findings),
   };
-  const tmp = join(tmpdir(), `pi-ocr-pr-${String(Date.now())}.json`);
-  await writeFile(tmp, JSON.stringify(payload), "utf8");
-  const result = await host.exec(
-    "gh",
-    [
-      "api",
-      "--method",
-      "POST",
-      `repos/${pr.repoSlug}/pulls/${String(pr.number)}/reviews`,
-      "--input",
-      tmp,
-    ],
-    { cwd, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
-  );
+  // The payload embeds source snippets: keep it private and delete it again.
+  const tmp = join(tmpdir(), `pi-ocr-pr-${randomUUID()}.json`);
+  await writeFile(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+  const result = await (async () => {
+    try {
+      return await host.exec(
+        "gh",
+        [
+          "api",
+          "--method",
+          "POST",
+          `repos/${pr.repoSlug}/pulls/${String(pr.number)}/reviews`,
+          "--input",
+          tmp,
+        ],
+        { cwd, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
+      );
+    } finally {
+      await unlink(tmp).catch(() => undefined);
+    }
+  })();
   const ok = (result.code ?? 0) === 0;
   return {
     posted: ok,

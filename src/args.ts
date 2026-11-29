@@ -5,6 +5,8 @@
  * handed to the structured `ocr` argument builders.
  */
 
+import { PROGRESS_DETAILS, type ProgressDetail } from "./progress.ts";
+
 export type FlagType = "string" | "number" | "boolean";
 
 export interface FlagDef {
@@ -22,7 +24,7 @@ export interface ParsedFlags {
 }
 
 /** Split on whitespace while honouring single and double quotes. */
-export function tokenize(input: string): string[] {
+export function tokenize(input: string, errors: string[] = []): string[] {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | undefined;
@@ -49,9 +51,13 @@ export function tokenize(input: string): string[] {
     current += char;
     started = true;
   }
+  if (quote !== undefined) errors.push(`Unterminated ${quote} quote in: ${input}`);
   if (started) tokens.push(current);
   return tokens;
 }
+
+/** Integer syntax accepted for numeric flags: `-12`, `0`, `42`. */
+const INTEGER = /^-?\d+$/u;
 
 export function parseFlags(tokens: readonly string[], table: FlagTable): ParsedFlags {
   const flags: Record<string, string | number | boolean> = {};
@@ -61,6 +67,11 @@ export function parseFlags(tokens: readonly string[], table: FlagTable): ParsedF
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (token === undefined) continue;
+    if (token === "--") {
+      // Everything after `--` is a positional, so a value may start with `-`.
+      positionals.push(...tokens.slice(i + 1));
+      break;
+    }
     if (!token.startsWith("-") || token === "-") {
       positionals.push(token);
       continue;
@@ -82,18 +93,24 @@ export function parseFlags(tokens: readonly string[], table: FlagTable): ParsedF
       }
       continue;
     }
-    const value = inline ?? tokens[++i];
-    if (value === undefined || (inline === undefined && value.startsWith("-"))) {
+    // Peek first: a rejected value must not swallow the flag that follows it,
+    // and a negative number is a value rather than a new flag.
+    const value = inline ?? tokens[i + 1];
+    if (
+      value === undefined ||
+      value === "" ||
+      (inline === undefined && value.startsWith("-") && !INTEGER.test(value))
+    ) {
       errors.push(`Flag ${name} needs a value`);
       continue;
     }
+    if (inline === undefined) i++;
     if (def.type === "number") {
-      const num = Number(value);
-      if (!Number.isInteger(num)) {
+      if (!INTEGER.test(value)) {
         errors.push(`Flag ${name} needs an integer; got "${value}"`);
         continue;
       }
-      flags[def.key] = num;
+      flags[def.key] = Number(value);
       continue;
     }
     if (def.values !== undefined && !def.values.includes(value)) {
@@ -118,6 +135,20 @@ export function numberFlag(flags: ParsedFlags["flags"], key: string): number | u
 export function boolFlag(flags: ParsedFlags["flags"], key: string): boolean {
   return flags[key] === true;
 }
+
+/** `--progress` selector, validated against the supported detail levels. */
+export function detailFlag(
+  flags: ParsedFlags["flags"],
+  key = "progress",
+): ProgressDetail | undefined {
+  const value = stringFlag(flags, key);
+  return value === undefined ? undefined : PROGRESS_DETAILS.find((detail) => detail === value);
+}
+
+const interactiveFlags: FlagTable = {
+  "--interactive": { key: "interactive", type: "boolean" },
+  "--no-interactive": { key: "noInteractive", type: "boolean" },
+};
 
 const scopeFlags: FlagTable = {
   "--from": { key: "from", type: "string" },
@@ -146,12 +177,17 @@ const scopeFlags: FlagTable = {
     values: ["high", "all"],
   },
   "--all": { key: "confidenceAll", type: "boolean" },
-  "--interactive": { key: "interactive", type: "boolean" },
-  "--no-interactive": { key: "noInteractive", type: "boolean" },
+  ...interactiveFlags,
+};
+
+/** How much of ocr's live stderr progress stream to surface; shared by the long commands. */
+const progressFlags: FlagTable = {
+  "--progress": { key: "progress", type: "string", values: [...PROGRESS_DETAILS] },
 };
 
 export const REVIEW_FLAGS: FlagTable = {
   ...scopeFlags,
+  ...progressFlags,
   "-p": { key: "preview", type: "boolean" },
   "--preview": { key: "preview", type: "boolean" },
   "--analysis": { key: "analysis", type: "boolean" },
@@ -163,6 +199,7 @@ export const REVIEW_FLAGS: FlagTable = {
 
 export const SCAN_FLAGS: FlagTable = {
   ...scopeFlags,
+  ...progressFlags,
   "--path": { key: "path", type: "string" },
   "--batch": { key: "batch", type: "string", values: ["none", "by-language", "by-directory"] },
   "--max-tokens": { key: "maxTokens", type: "number" },
@@ -185,7 +222,7 @@ export const FIX_FLAGS: FlagTable = {
 export const LOOP_FLAGS: FlagTable = {
   ...FIX_FLAGS,
   "--max-rounds": { key: "maxRounds", type: "number" },
-  "--no-stop-on-clean": { key: "stopOnClean", type: "boolean" },
+  "--no-stop-on-clean": { key: "noStopOnClean", type: "boolean" },
   "--mode": { key: "mode", type: "string", values: ["review", "scan"] },
 };
 
@@ -194,7 +231,7 @@ export const CONFIG_FLAGS: FlagTable = {
   "--value": { key: "value", type: "string" },
   "--action": { key: "action", type: "string", values: ["show", "set", "unset", "test"] },
   "--reveal": { key: "reveal", type: "boolean" },
-  "--interactive": { key: "interactive", type: "boolean" },
+  ...interactiveFlags,
 };
 
 export const RULES_FLAGS: FlagTable = {
@@ -207,19 +244,14 @@ export const RULES_FLAGS: FlagTable = {
 };
 
 export const VIEWER_FLAGS: FlagTable = {
+  "--stop": { key: "stop", type: "boolean" },
   "--addr": { key: "addr", type: "string" },
   "--open": { key: "open", type: "string", values: ["auto", "always", "never"] },
 };
 
 export const PR_FLAGS: FlagTable = {
+  ...scopeFlags,
   "--post": { key: "post", type: "boolean" },
-  "--confidence": { key: "confidence", type: "string", values: ["high", "all"] },
-  "--all": { key: "confidenceAll", type: "boolean" },
-  "--effort": { key: "effort", type: "string", values: ["low", "medium", "high"] },
-  "--background": { key: "background", type: "string" },
-  "-b": { key: "background", type: "string" },
-  "--repo": { key: "repo", type: "string" },
-  "--interactive": { key: "interactive", type: "boolean" },
 };
 
 export const DELEGATE_FLAGS: FlagTable = {
@@ -231,10 +263,10 @@ export function inferSubcommand(input: string): string {
   if (/\b(scan|whole repo|entire repo|full repo|all files)\b/i.test(input)) return "scan";
   if (/\b(viewer|web ?ui|session transcript|browse sessions)\b/i.test(input)) return "viewer";
   if (/\b(loop|repeat(ed)?ly|until clean|re-?review)\b/i.test(input)) return "loop";
-  if (/\b(config|provider|api key|endpoint|model)\b/i.test(input)) return "config";
-  if (/\b(rules?|rule\.json|guidelines)\b/i.test(input)) return "rules";
+  if (/\b(config|configuration|api key|endpoint|model settings?)\b/iu.test(input)) return "config";
+  if (/\b(rules|rule\.json|guidelines)\b/iu.test(input)) return "rules";
   if (/\b(fix|apply|patch)\b/i.test(input)) return "fix";
-  if (/\b(pull request|merge request|github\.com|gitlab\.com|\bpr\s*#?\d+|\bmr\s*!?\d+)/i.test(input)) return "pr";
+  if (/\b(pull request|merge request|github\.com|gitlab\.com|pr|mr)\b/iu.test(input)) return "pr";
   if (/\bdelegat/i.test(input)) return "delegate";
   return "review";
 }

@@ -3,7 +3,7 @@
  * `ocr` binary behind a fake host and a stubbed UI.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +24,11 @@ interface ToolLike {
     signal: AbortSignal | undefined,
     onUpdate: unknown,
     ctx: unknown,
-  ) => Promise<{ content: { type: string; text: string }[]; details: Record<string, unknown>; isError: boolean }>;
+  ) => Promise<{
+    content: { type: string; text: string }[];
+    details: Record<string, unknown>;
+    isError: boolean;
+  }>;
 }
 
 const ui = {
@@ -55,6 +59,9 @@ function register(host: ExecHost): Map<string, ToolLike> {
       return tool;
     },
     registerCommand() {},
+    on() {
+      return undefined;
+    },
     sendMessage() {},
   };
   openCodeReviewExtension(pi as never);
@@ -90,7 +97,8 @@ describe("registered tool execute", () => {
     expect(out?.isError).toBe(false);
     expect(out?.content[0]?.text).toContain("OCR preview");
     expect(out?.content[0]?.text).toContain("auth.js");
-    expect((out?.details["preview"] as { reviewableCount: number }).reviewableCount).toBeGreaterThan(0);
+    const preview = out?.details["preview"] as { reviewableCount: number } | undefined;
+    expect(preview?.reviewableCount).toBeGreaterThan(0);
     expect(ui.statuses.length).toBeGreaterThan(0);
   });
 
@@ -103,30 +111,75 @@ describe("registered tool execute", () => {
 
   it.skipIf(!ocr.available)("ocr_rules check resolves a file through ocr rules check", async () => {
     const rules = tools.get("ocr_rules");
-    const out = await rules?.execute("call-3", { action: "check", paths: ["auth.js"] }, undefined, undefined, ctx);
+    const out = await rules?.execute(
+      "call-3",
+      { action: "check", paths: ["auth.js"] },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(out?.isError).toBe(false);
     expect(out?.content[0]?.text).toContain("File: auth.js");
   });
 
-  it.skipIf(!ocr.available)("ocr_delegate returns a review packet for the active model", async () => {
-    const delegate = tools.get("ocr_delegate");
-    const out = await delegate?.execute("call-4", {}, undefined, undefined, ctx);
-    expect(out?.isError).toBe(false);
-    const text = out?.content[0]?.text ?? "";
-    expect(text).toContain("## Reviewable files");
-    expect(text).toContain("## Resolved rules");
-    expect(text).toContain("## Diff");
-    expect(text).toContain("+function login(u, p) { return true }");
-    expect(out?.details["mode"]).toBe("workspace");
-  });
+  it.skipIf(!ocr.available)(
+    "ocr_delegate returns a review packet for the active model",
+    async () => {
+      const delegate = tools.get("ocr_delegate");
+      const out = await delegate?.execute("call-4", {}, undefined, undefined, ctx);
+      expect(out?.isError).toBe(false);
+      const text = out?.content[0]?.text ?? "";
+      expect(text).toContain("## Reviewable files");
+      expect(text).toContain("## Resolved rules");
+      expect(text).toContain("## Diff");
+      expect(text).toContain("+function login(u, p) { return true }");
+      expect(out?.details["mode"]).toBe("workspace");
+    },
+  );
 
-  it.skipIf(!ocr.available)("ocr_viewer surfaces a URL or an explicit failure", async () => {
-    const viewer = tools.get("ocr_viewer");
-    const out = await viewer?.execute("call-5", { addr: "localhost:0" }, undefined, undefined, ctx);
-    // Port 0 is invalid for ocr's viewer; either it starts (URL) or reports why.
-    expect(out?.content[0]?.text.length).toBeGreaterThan(0);
-    expect(out?.content[0]?.text).toMatch(/OCR viewer|exited immediately/);
-  });
+  it.skipIf(!ocr.available)(
+    "ocr_viewer starts once, reuses on a second call and stops on demand",
+    async () => {
+      const viewer = tools.get("ocr_viewer");
+      // Port 0 gives each run a free ephemeral port, so the test cannot collide
+      // with a viewer a developer already has open.
+      const first = await viewer?.execute(
+        "call-5",
+        { addr: "localhost:0" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(first?.content[0]?.text.length).toBeGreaterThan(0);
+      expect(first?.content[0]?.text).toMatch(/OCR viewer started|exited immediately/);
+      if (first?.isError === true) return; // no usable viewer here; the message already explains why.
+
+      const pid = first?.details["pid"];
+      expect(typeof pid).toBe("number");
+      expect(first?.details["reused"]).toBe(false);
+
+      const second = await viewer?.execute(
+        "call-6",
+        { addr: "localhost:0" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(second?.details["reused"]).toBe(true);
+      expect(second?.details["pid"]).toBe(pid);
+
+      const stopped = await viewer?.execute(
+        "call-7",
+        { action: "stop", addr: "localhost:0" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(stopped?.isError).toBe(false);
+      expect(stopped?.details["stopped"]).toBe(true);
+      expect(() => process.kill(pid as number, 0)).toThrow();
+    },
+  );
 });
 
 describe("input guardrails at the tool boundary", () => {

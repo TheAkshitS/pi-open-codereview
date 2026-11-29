@@ -1,0 +1,8 @@
+#!/bin/sh
+# Use the project-local vite-plus binary: GUI Git clients and IDEs often run
+# hooks with a PATH that does not include a globally installed `vp`.
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -x "$root/node_modules/.bin/vp" ]; then
+  exec "$root/node_modules/.bin/vp" staged
+fi
+exec vp staged

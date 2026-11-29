@@ -6,7 +6,13 @@
  */
 
 /** JSON value, used at parse boundaries instead of `unknown`. */
-export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
 
 export type Severity = "critical" | "high" | "medium" | "low" | "unknown";
 
@@ -108,18 +114,27 @@ export interface ExecResultLike {
   truncated?: boolean;
 }
 
+/** Options accepted by both host command runners. */
+export interface ExecOptions {
+  cwd?: string;
+  signal?: AbortSignal;
+  timeout?: number;
+  maxBuffer?: number;
+}
+
+/** Options for the streaming runner: the shared bag plus a stderr line sink. */
+export interface StreamOptions extends ExecOptions {
+  onStderrLine?: (line: string) => void;
+}
+
 /** Minimal surface of `pi` used by the CLI layer, so tests can fake it. */
 export interface ExecHost {
-  exec(
-    command: string,
-    args: string[],
-    options?: {
-      cwd?: string;
-      signal?: AbortSignal;
-      timeout?: number;
-      maxBuffer?: number;
-    },
-  ): Promise<ExecResultLike>;
+  exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResultLike>;
+  /**
+   * Optional streaming variant. Without it, long runs stay silent until they exit.
+   * Tests fake `exec` only, so the buffered path stays covered.
+   */
+  stream?(command: string, args: string[], options?: StreamOptions): Promise<ExecResultLike>;
 }
 
 export type OcrErrorKind =
