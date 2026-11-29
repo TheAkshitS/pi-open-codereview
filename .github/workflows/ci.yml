@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to commit SHAs; bump the tag comment with the SHA.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      # The integration, tool and rules tests exercise the real binary; they
+      # assert `ocr.available`, so a missing ocr fails the gate rather than
+      # silently reducing coverage.
+      - run: npm i -g '@alibaba-group/open-code-review@^1.14'
+
+      - run: pnpm install --frozen-lockfile
+
+      # typecheck, format, lint and test — the same gate the pre-push flow uses.
+      - run: pnpm run check
