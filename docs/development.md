@@ -45,3 +45,28 @@ Rules that keep the layering intact:
 - **`types.ts` mirrors `ocr`'s JSON** after normalisation, so callers never deal with snake_case/camelCase variance.
 
 Tests have their own file: [testing.md](testing.md).
+
+## Releasing
+
+Two workflows, no manual version bumps in a PR:
+
+- [release-please](../.github/workflows/release-please.yml) opens a release PR
+  on every push to `main` that bumps `package.json` and `CHANGELOG.md`. Merging
+  it creates the tag and the GitHub release.
+- [publish](../.github/workflows/publish.yml) reruns the check gate on the
+  released tag and then runs `npm publish`, authenticating through OIDC trusted
+  publishing. There is no `NPM_TOKEN` secret to store or rotate.
+
+Two steps happen outside the repo, once:
+
+1. Publish `0.1.0` by hand first. npm only exposes trusted-publisher settings
+   for a package that already exists on the registry.
+2. On npmjs.com, open the package → Settings → Trusted publishing and add a
+   GitHub Actions connection for owner `TheAkshitS`, repository
+   `pi-open-codereview`, workflow `publish.yml`. A new connection must complete
+   a successful publish within two days or it expires, so add it when a version
+   that still needs publishing is next in line.
+
+`RELEASE_PLEASE_TOKEN` is optional. With it the release PR is authored by a real
+actor, so its own CI runs; without it the workflow falls back to `GITHUB_TOKEN`
+and the release PR silently skips checks.

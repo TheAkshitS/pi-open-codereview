@@ -27,7 +27,10 @@ jobs:
       # The integration, tool and rules tests exercise the real binary; they
       # assert `ocr.available`, so a missing ocr fails the gate rather than
       # silently reducing coverage.
-      - run: npm i -g '@alibaba-group/open-code-review@^1.14'
+      # Pinned, not a range: the tests assert ocr behaviour, so a silent
+      # upstream bump would change what CI proves. Bump together with
+      # publish.yml.
+      - run: npm i -g '@alibaba-group/open-code-review@1.14.4'
 
       - run: pnpm install --frozen-lockfile
 
