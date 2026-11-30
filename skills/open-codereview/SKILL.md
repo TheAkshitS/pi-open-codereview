@@ -5,7 +5,7 @@ description: Run Open Code Review (ocr) for an independent diff review or whole-
 
 # Open Code Review (ocr)
 
-This skill drives the pi extension `pi-open-codereview`, which wraps the
+This skill drives the pi extension `@theakshits/pi-open-codereview`, which wraps the
 `ocr` CLI from `@alibaba-group/open-code-review` — docs: <https://open-codereview.ai/>.
 
 ## Pick the right tool
