@@ -23,15 +23,17 @@ apart.
 flowchart TD
   index["index.ts<br/>pi entry: tools, commands, /ocr router"] --> args["args.ts<br/>command text to typed flags"]
   index --> actions["actions.ts<br/>shared actions"]
+  index --> modes["modes.ts<br/>deterministic orchestration"]
   index --> cli["cli.ts<br/>spawns ocr"]
   index --> spawn["spawn.ts<br/>streaming exec"]
-  actions --> modes["modes.ts<br/>deterministic orchestration"]
+  args --> progress["progress.ts<br/>stderr to status lines"]
+  actions --> modes
   actions --> ui["ui.ts<br/>presentation, TUI, fix reports"]
   actions --> report["report.ts<br/>SARIF and Markdown exporters"]
   report --> cli
   modes --> cli
   modes --> spawn
-  modes --> progress["progress.ts<br/>stderr to status lines"]
+  modes --> progress
   ui --> modes
   ui --> cli
   cli --> ocr[("ocr binary")]
@@ -43,7 +45,7 @@ flowchart TD
 Rules that keep the layering intact:
 
 - **Registration lives only in `index.ts`.** A new tool or command means a schema/route there plus an action in `actions.ts`.
-- **Every tool has a matching slash command, and both share the same action.** Do not duplicate behaviour across the two surfaces.
+- **Every tool has a matching slash command, and both share the same action.** Do not duplicate behaviour across the two surfaces. A few user-facing commands are intentionally command-only with no `ocr_*` tool: `/ocr` (router), `/ocr-setup`, `/ocr-auth`, and `/ocr-sessions`.
 - **`review` and `scan` share one flag list.** A flag both modes accept belongs in `pushRunScope` / `pushJsonOutput` in `cli.ts`, never in just one builder — the two modes must not drift apart.
 - **Deterministic logic belongs in `modes.ts`**, not next to the model call. File discovery, rule resolution, diff collection and edit application are unit tested without an LLM.
 - **`types.ts` mirrors `ocr`'s JSON** after normalisation, so callers never deal with snake_case/camelCase variance.
@@ -57,9 +59,10 @@ Two workflows, no manual version bumps in a PR:
 - [release-please](../.github/workflows/release-please.yml) opens a release PR
   on every push to `main` that bumps `package.json` and `CHANGELOG.md`. Merging
   it creates the tag and the GitHub release.
-- [publish](../.github/workflows/publish.yml) reruns the check gate on the
-  released tag and then runs `npm publish`, authenticating through OIDC trusted
-  publishing. There is no `NPM_TOKEN` secret to store or rotate.
+- [publish](../.github/workflows/publish.yml) reruns the check gate and
+  `pnpm run test:pack` on the released tag and then runs `npm publish`,
+  authenticating through OIDC trusted publishing. There is no `NPM_TOKEN`
+  secret to store or rotate.
 
 Two steps happen outside the repo, once:
 

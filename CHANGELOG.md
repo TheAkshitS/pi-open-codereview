@@ -21,4 +21,5 @@ Initial release.
   (`/ocr-viewer --stop`) ends it, and quitting pi stops the viewers the session
   started.
 - GitHub PR / GitLab MR review with explicitly confirmed posting.
+- Interactive findings navigator (`--interactive`).
 - Bundled `open-codereview` skill.

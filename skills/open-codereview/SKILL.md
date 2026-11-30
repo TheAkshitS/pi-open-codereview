@@ -1,6 +1,6 @@
 ---
 name: open-codereview
-description: Run Open Code Review (ocr) for an independent review diff scan, or delegate a review to this model without a second API key, apply high-confidence fixes, loop until clean, inspect config/rules, or review a PR/MR. Use when asked for a code review, a second opinion on changes, a full-repo scan, an auto-fix, or a review of a pull/merge request.
+description: Run Open Code Review (ocr) for an independent diff review or whole-file scan, or delegate a review to this model without a second API key, apply high-confidence fixes, loop until clean, inspect config/rules, or review a PR/MR. Use when asked for a code review, a second opinion on changes, a full-repo scan, an auto-fix, or a review of a pull/merge request.
 ---
 
 # Open Code Review (ocr)
@@ -19,7 +19,9 @@ This skill drives the pi extension `pi-open-codereview`, which wraps the
 | Fix, re-review, verify until clean            | `ocr_loop`      |
 | Which rules apply to these files?             | `ocr_rules`     |
 | Change provider/model/endpoint                | `ocr_config`    |
-| Browse past review sessions                   | `/ocr-sessions` |
+| Check readiness (binary, git, auth, config)   | `/ocr-setup`    |
+| Check auth status or list providers/models    | `/ocr-auth`     |
+| Browse and resume past review sessions        | `/ocr-sessions` |
 | Open the review WebUI                         | `ocr_viewer`    |
 | Review a GitHub PR / GitLab MR                | `ocr_pr`        |
 
@@ -59,11 +61,11 @@ what would be reviewed (no LLM call, no cost).
 /ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort high] [--sarif out.sarif] [--save-md out.md] [--preview]
 /ocr-review-delegate [--from ref] [--to ref] [-c sha]
 /ocr-scan [--path src,lib] [--sarif out.sarif] [--save-md out.md] [--preview]
-/ocr-fix [scope] [--path src] [--dry-run] [--include-low-confidence]
-/ocr-loop [scope] [--max-rounds 3] [--no-stop-on-clean]
-/ocr-config [show|set|unset|test]
-/ocr-rules [check <paths>|scaffold] [--scope project|global]
-/ocr-viewer [--addr host:port] [--open never]
+/ocr-fix [scope] [--path src] [--scan] [--dry-run] [--include-low-confidence]
+/ocr-loop [scope] [--mode review|scan] [--path src] [--max-rounds 3] [--no-stop-on-clean] [--include-low-confidence]
+/ocr-config [show|set|unset|test] [key] [value] [--reveal]
+/ocr-rules [check <paths>|scaffold] [--scope project|global] [--overwrite]
+/ocr-viewer [--addr host:port] [--open auto|always|never] [--stop]
 /ocr-pr <number|url> [--post]
 /ocr-setup
 /ocr-auth [status|login|providers|models]
