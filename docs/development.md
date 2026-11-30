@@ -74,6 +74,10 @@ Two steps happen outside the repo, once:
    a successful publish within two days or it expires, so add it when a version
    that still needs publishing is next in line.
 
-`RELEASE_PLEASE_TOKEN` is optional. With it the release PR is authored by a real
-actor, so its own CI runs; without it the workflow falls back to `GITHUB_TOKEN`
-and the release PR silently skips checks.
+`RELEASE_PLEASE_TOKEN` is optional. With it (a fine-grained PAT with
+`Contents: Read & write` and `Pull requests: Read & write`), the release PR is
+authored by a real actor so its own CI runs, and the created GitHub Release
+automatically triggers `publish.yml`. Without it, `release-please` falls back to
+`GITHUB_TOKEN`, which skips PR checks and does not trigger `on: release` — so
+after merging a release PR you must dispatch `publish.yml` manually
+(`gh workflow run publish.yml -f tag=vX.Y.Z`).
