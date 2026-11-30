@@ -5,7 +5,7 @@
 [![CI](https://github.com/TheAkshitS/pi-open-codereview/actions/workflows/ci.yml/badge.svg)](https://github.com/TheAkshitS/pi-open-codereview/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node >= 22.19](https://img.shields.io/badge/node-%3E%3D22.19-339933)](package.json)
-![npm: not published yet](https://img.shields.io/badge/npm-not%20published%20yet-lightgrey)
+[![npm](https://img.shields.io/npm/v/%40theakshits%2Fpi-open-codereview)](https://www.npmjs.com/package/@theakshits/pi-open-codereview)
 
 [Open Code Review](https://open-codereview.ai/) (ocr) inside [pi](https://pi.dev):
 a separately configured reviewer for your diff, whole-file scans, safe
@@ -43,23 +43,18 @@ documented at <https://open-codereview.ai/>.
 ## Install
 
 ```bash
-# works today — from GitHub
+# from npm
+pi install npm:@theakshits/pi-open-codereview
+
+# from GitHub
 pi install git:github.com/TheAkshitS/pi-open-codereview
 
-# works today — from a local checkout
+# from a local checkout
 pi install ./pi-open-codereview
-
-# only after the first npm publish — not on the registry yet
-pi install npm:@theakshits/pi-open-codereview
 
 # quick, no-install trial
 pi -e ./pi-open-codereview/src/index.ts
 ```
-
-The package is not on the npm registry yet: `npm view @theakshits/pi-open-codereview version`
-returns 404. Use the git or local install above; the npm line starts working once
-the first release is published by hand (see
-[docs/development.md](docs/development.md#releasing)).
 
 pi reads the `pi.extensions` / `pi.skills` manifest in `package.json`; the
 bundled skill is available as `/skill:open-codereview`.
@@ -72,7 +67,7 @@ installs without asking. Run the first two lines in a terminal, the rest inside
 pi:
 
 ```bash
-pi install git:github.com/TheAkshitS/pi-open-codereview   # terminal
+pi install npm:@theakshits/pi-open-codereview             # terminal
 ocr auth login                                            # terminal; or set a provider key
 /ocr-config test                                          # in pi: confirm the provider works
 /ocr-review --preview                                     # in pi: free, file list only
