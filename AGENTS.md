@@ -1,6 +1,6 @@
 # pi-open-codereview
 
-pi extension exposing [Open Code Review](https://open-codereview.ai/) (`ocr`) as pi tools, `/ocr*` commands, and a bundled `open-code-review` skill.
+pi extension exposing [Open Code Review](https://open-codereview.ai/) (`ocr`) as pi tools, `/ocr*` commands, and a bundled `open-codereview` skill.
 
 **Package manager:** pnpm (version pinned by `packageManager` in `package.json`).
 

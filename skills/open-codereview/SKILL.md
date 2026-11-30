@@ -1,6 +1,6 @@
 ---
-name: open-code-review
-description: Run Open Code Review (ocr) independently of the author — review diffs, scan whole files, delegate a review to this model without a second API key, apply high-confidence fixes, loop until clean, inspect config/rules, or review a PR/MR. Use when asked for a code review, a second opinion on changes, a full-repo scan, an auto-fix, or a review of a pull/merge request.
+name: open-codereview
+description: Run Open Code Review (ocr) for an independent review diff scan, or delegate a review to this model without a second API key, apply high-confidence fixes, loop until clean, inspect config/rules, or review a PR/MR. Use when asked for a code review, a second opinion on changes, a full-repo scan, an auto-fix, or a review of a pull/merge request.
 ---
 
 # Open Code Review (ocr)
@@ -10,17 +10,18 @@ This skill drives the pi extension `pi-open-codereview`, which wraps the
 
 ## Pick the right tool
 
-| User asks for                                 | Use            |
-| --------------------------------------------- | -------------- |
-| Review my changes / this branch / this commit | `ocr_review`   |
-| Review using _this_ model, no OCR API key     | `ocr_delegate` |
-| Scan whole files / the whole repo             | `ocr_scan`     |
-| Fix the findings automatically                | `ocr_fix`      |
-| Fix, re-review, verify until clean            | `ocr_loop`     |
-| Which rules apply to these files?             | `ocr_rules`    |
-| Change provider/model/endpoint                | `ocr_config`   |
-| Browse past review sessions                   | `ocr_viewer`   |
-| Review a GitHub PR / GitLab MR                | `ocr_pr`       |
+| User asks for                                 | Use             |
+| --------------------------------------------- | --------------- |
+| Review my changes / this branch / this commit | `ocr_review`    |
+| Review using _this_ model, no OCR API key     | `ocr_delegate`  |
+| Scan whole files / the whole repo             | `ocr_scan`      |
+| Fix the findings automatically                | `ocr_fix`       |
+| Fix, re-review, verify until clean            | `ocr_loop`      |
+| Which rules apply to these files?             | `ocr_rules`     |
+| Change provider/model/endpoint                | `ocr_config`    |
+| Browse past review sessions                   | `/ocr-sessions` |
+| Open the review WebUI                         | `ocr_viewer`    |
+| Review a GitHub PR / GitLab MR                | `ocr_pr`        |
 
 Prefer the tools over guessing. Use `preview: true` when you only need to know
 what would be reviewed (no LLM call, no cost).
@@ -35,7 +36,10 @@ what would be reviewed (no LLM call, no cost).
    filter is `high` (critical + high). Use `confidence: "all"` when the user
    asks for everything.
 4. **Act.** Only auto-fix findings that carry `suggestion_code` and
-   `existing_code`. Report skipped/ambiguous fixes instead of guessing.
+   `existing_code`. `ocr_fix` returns a plan by default; call it again with
+   `apply: true` only after the user agrees (a UI confirmation may still
+   appear). `ocr_loop` refuses to run without `apply: true`. Report
+   skipped/ambiguous fixes instead of guessing.
 5. **Verify.** After fixes, re-run the review (or use `ocr_loop`, which does it
    and reports resolved/new findings per round).
 
@@ -52,13 +56,16 @@ what would be reviewed (no LLM call, no cost).
 ## Command quick reference
 
 ```text
-/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort high] [--preview]
+/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort high] [--sarif out.sarif] [--save-md out.md] [--preview]
 /ocr-review-delegate [--from ref] [--to ref] [-c sha]
-/ocr-scan [--path src,lib] [--preview]
+/ocr-scan [--path src,lib] [--sarif out.sarif] [--save-md out.md] [--preview]
 /ocr-fix [scope] [--path src] [--dry-run] [--include-low-confidence]
 /ocr-loop [scope] [--max-rounds 3] [--no-stop-on-clean]
 /ocr-config [show|set|unset|test]
 /ocr-rules [check <paths>|scaffold] [--scope project|global]
 /ocr-viewer [--addr host:port] [--open never]
 /ocr-pr <number|url> [--post]
+/ocr-setup
+/ocr-auth [status|login|providers|models]
+/ocr-sessions
 ```
