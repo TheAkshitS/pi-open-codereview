@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.1",
+  "generator": { "name": "ocr", "version": "1.15.0" },
+  "review_status": "complete",
+  "status": "success",
+  "session_id": "2b8c4e10-6a5d-4c3e-8f7a-9d1e0b2c3a44",
+  "metadata": { "created_by": "fake ocr 1.15" },
+  "summary": {
+    "filesReviewed": 2,
+    "comments": 2,
+    "totalTokens": 2048,
+    "inputTokens": 1800,
+    "outputTokens": 248,
+    "elapsed": "9s"
+  },
+  "findings": [
+    {
+      "file_path": "src/auth.js",
+      "title": "Auth bypass",
+      "description": "Login accepts any password.",
+      "severity": "HIGH",
+      "category": "security",
+      "startLine": 2,
+      "endLine": 3,
+      "existingCode": "function login(u,p){ return true }",
+      "suggestionCode": "function login(u,p){ return u === p }"
+    },
+    {
+      "file_path": "math.js",
+      "title": "Wrong operator",
+      "description": "Subtraction replaced addition.",
+      "severity": "low",
+      "category": "bug",
+      "startLine": 2,
+      "endLine": 2
+    }
+  ],
+  "warnings": [{ "type": "agent", "file": "math.js", "message": "new warning shape" }]
+}

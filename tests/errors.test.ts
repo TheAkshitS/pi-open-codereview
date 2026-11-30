@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeGit, probeOcr, runOcr, runOcrJson } from "../src/cli.ts";
@@ -117,6 +117,55 @@ describe("JSON output handling", () => {
     const host = hostReturning({ stdout: '{"status":"success","comments":[]}' });
     const run = await runOcrJson(host, (out) => ["review", "--output", out], { cwd: "/tmp" });
     expect(run.json).toEqual({ status: "success", comments: [] });
+  });
+
+  it("ignores a pre-existing output file the run never touched", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ocr-out-"));
+    const output = join(dir, "review.json");
+    await writeFile(output, '{"status":"stale"}', "utf8");
+    const host = hostReturning({ stdout: '{"status":"fresh","comments":[]}' });
+    const run = await runOcrJson(host, (out) => ["review", "--output", out], {
+      cwd: "/tmp",
+      output,
+    });
+    expect(run.json).toEqual({ status: "fresh", comments: [] });
+  });
+
+  it("does not delete a caller-supplied output file when the run fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ocr-out-"));
+    const output = join(dir, "review.json");
+    await writeFile(output, '{"status":"previous"}', "utf8");
+    const host = hostReturning({ stdout: "", stderr: "boom", code: 1 });
+    const run = await runOcrJson(host, (out) => ["review", "--output", out], {
+      cwd: "/tmp",
+      output,
+    });
+    expect(run.result.ok).toBe(false);
+    expect(await readFile(output, "utf8")).toBe('{"status":"previous"}');
+  });
+
+  it("falls back to stdout when a rewritten file keeps its old mtime", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ocr-out-"));
+    const output = join(dir, "review.json");
+    await writeFile(output, '{"status":"stale"}', "utf8");
+    // Pin a whole-second mtime so the rewrite below can restore exactly the same value.
+    await utimes(output, 1_700_000_000, 1_700_000_000);
+    const host: ExecHost = {
+      async exec(_command, args) {
+        const file = args[args.indexOf("--output") + 1];
+        if (file === undefined) throw new Error("no output path");
+        await writeFile(file, '{"status":"written-but-same-mtime"}', "utf8");
+        // A coarse filesystem clock can leave mtime unchanged; the runner must
+        // treat that as stale and use stdout rather than trust the file blindly.
+        await utimes(file, 1_700_000_000, 1_700_000_000);
+        return { stdout: '{"status":"stdout-fallback","comments":[]}', stderr: "", code: 0 };
+      },
+    };
+    const run = await runOcrJson(host, (out) => ["review", "--output", out], {
+      cwd: "/tmp",
+      output,
+    });
+    expect(run.json).toEqual({ status: "stdout-fallback", comments: [] });
   });
 
   it("throws a parse error with a snippet for unparseable output", async () => {

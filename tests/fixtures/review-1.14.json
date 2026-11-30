@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "review_status": "complete",
+  "status": "success",
+  "session_id": "8a2e2b5d-f1e0-479e-8ea6-b7f531107281",
+  "summary": {
+    "files_reviewed": 2,
+    "comments": 2,
+    "total_tokens": 1234,
+    "input_tokens": 1000,
+    "output_tokens": 234,
+    "elapsed": "12s"
+  },
+  "comments": [
+    {
+      "path": "src/auth.js",
+      "content": "Login always returns true; authentication is bypassed.",
+      "severity": "critical",
+      "category": "security",
+      "start_line": 2,
+      "end_line": 3,
+      "existing_code": "function login(u,p){ return true }",
+      "suggestion_code": "function login(u,p){ return u === p }",
+      "thinking": "The diff removes the comparison."
+    },
+    {
+      "path": "math.js",
+      "content": "Subtraction replaced addition; likely a typo.",
+      "severity": "low",
+      "category": "bug",
+      "start_line": 2,
+      "end_line": 2
+    }
+  ],
+  "warnings": [{ "type": "agent", "file": "math.js", "message": "partial parse" }]
+}

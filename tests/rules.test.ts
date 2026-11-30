@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   mergeRuleGroups,
   ocrConfigPath,
@@ -90,6 +90,15 @@ describe("scaffoldRuleFile", () => {
     const home = await mkdtemp(join(tmpdir(), "ocr-home-"));
     const result = await scaffoldRuleFile({ cwd: "/tmp", scope: "global", home });
     expect(result.path).toBe(join(home, ".opencodereview", "rule.json"));
+  });
+
+  it("names an existing broken rule file instead of failing to parse it", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-rules-"));
+    const file = join(cwd, ".opencodereview", "rule.json");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "{ not json");
+    await expect(scaffoldRuleFile({ cwd, scope: "project" })).rejects.toThrow(/not valid JSON/u);
+    expect(await readFile(file, "utf8")).toBe("{ not json");
   });
 });
 

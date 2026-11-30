@@ -61,6 +61,7 @@ describe("extension load check", () => {
     expect(commands.sort()).toEqual(
       [
         "ocr",
+        "ocr-auth",
         "ocr-config",
         "ocr-fix",
         "ocr-loop",
@@ -69,6 +70,8 @@ describe("extension load check", () => {
         "ocr-review-delegate",
         "ocr-rules",
         "ocr-scan",
+        "ocr-sessions",
+        "ocr-setup",
         "ocr-viewer",
       ].sort(),
     );
@@ -104,6 +107,8 @@ describe("extension load check", () => {
         "repo",
         "resume",
         "rule",
+        "sarif",
+        "saveMd",
         "timeout",
         "to",
       ].sort(),

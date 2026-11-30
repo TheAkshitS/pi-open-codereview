@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "mode": "workspace",
+  "repository": "/repo",
+  "total_files": 3,
+  "reviewable_count": 3,
+  "excluded_count": 0,
+  "total_insertions": 3,
+  "total_deletions": 2,
+  "reviewable_files": [
+    { "path": "auth.js", "status": "modified", "insertions": 1, "deletions": 1 },
+    { "path": "math.js", "status": "modified", "insertions": 1, "deletions": 1 },
+    { "path": "new.js", "status": "added", "insertions": 1, "deletions": 0 }
+  ],
+  "excluded_files": []
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": "1",
+  "review_status": "complete",
+  "status": "success",
+  "session_id": "5f0d9b7c-3d4a-4e2f-9a11-7c6b2d8e4f10",
+  "summary": {
+    "files_reviewed": 1,
+    "comments": 1,
+    "total_tokens": 640,
+    "input_tokens": 512,
+    "output_tokens": 128,
+    "elapsed": "4s"
+  },
+  "comments": [
+    {
+      "path": "src/scan.js",
+      "content": "Hardcoded credential committed in source.",
+      "severity": "high",
+      "category": "security",
+      "start_line": 4,
+      "end_line": 4,
+      "existing_code": "const token = 'hardcoded'",
+      "suggestion_code": "const token = process.env.TOKEN"
+    }
+  ],
+  "warnings": []
+}

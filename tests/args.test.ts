@@ -136,6 +136,12 @@ describe("other builders", () => {
       "https://x/v1",
     ]);
     expect(() => buildConfigSetArgs("bad key", "x")).toThrow(OcrError);
+    expect(() => buildConfigSetArgs("a.b", "-sk-live-123")).toThrow(/must not start with/u);
+    try {
+      buildConfigSetArgs("a.b", "-sk-live-123");
+    } catch (error) {
+      expect((error as Error).message).not.toContain("sk-live-123");
+    }
     expect(buildViewerArgs({ addr: "localhost:5483", open: "never" })).toEqual([
       "viewer",
       "--addr",
@@ -225,6 +231,32 @@ describe("tokenize", () => {
 
     expect(tokenize('review --exclude "src/**', errors)).toEqual(["review", "--exclude", "src/**"]);
     expect(errors).toEqual(['Unterminated " quote in: review --exclude "src/**']);
+  });
+});
+
+describe("scan tuning flags are not dropped", () => {
+  it("forwards budgets, max git procs and the no-* switches", () => {
+    const args = buildScanArgs({
+      maxTokens: 100,
+      maxTokensBudget: 200,
+      maxTools: 3,
+      maxGitProcs: 4,
+      noDedup: true,
+      noSummary: true,
+    });
+
+    expect(args[args.indexOf("--max-tokens") + 1]).toBe("100");
+    expect(args[args.indexOf("--max-tokens-budget") + 1]).toBe("200");
+    expect(args[args.indexOf("--max-tools") + 1]).toBe("3");
+    expect(args[args.indexOf("--max-git-procs") + 1]).toBe("4");
+    expect(args).toContain("--no-dedup");
+    expect(args).toContain("--no-summary");
+  });
+
+  it("forwards background-file", () => {
+    const args = buildScanArgs({ backgroundFile: "docs/context.md" });
+
+    expect(args[args.indexOf("--background-file") + 1]).toBe("docs/context.md");
   });
 });
 

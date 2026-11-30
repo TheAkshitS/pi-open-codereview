@@ -1,0 +1,12 @@
+{
+  "schema_version": "1",
+  "groups": [
+    {
+      "group_id": 1,
+      "source": "project",
+      "pattern": "**/*.js",
+      "files": ["auth.js", "math.js", "new.js"],
+      "rule": "#### Project Rules\n- Never compare a password with ==; use a constant-time comparison.\n- Keep arithmetic helpers pure and covered by a unit test."
+    }
+  ]
+}
