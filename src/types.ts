@@ -103,6 +103,8 @@ export interface RunResult {
   sessionId?: string;
   truncated: boolean;
   killed: boolean;
+  /** True when the caller's abort signal stopped the run (not a timeout). */
+  cancelled?: boolean;
   durationMs: number;
 }
 
@@ -140,9 +142,9 @@ export interface ExecHost {
 export type OcrErrorKind =
   | "missing-binary"
   | "missing-git"
-  | "git-too-old"
   | "exit"
   | "timeout"
+  | "cancelled"
   | "parse"
   | "input"
   | "unsupported";

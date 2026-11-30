@@ -5,6 +5,7 @@
  */
 
 import type {
+  AgentToolUpdateCallback,
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionToolContext,
@@ -42,16 +43,22 @@ import {
   type ScanParams,
 } from "./cli.ts";
 import {
+  authAction,
   configAction,
   delegateAction,
+  doctorAction,
   fixAction,
   loopAction,
   prAction,
   reviewAction,
   rulesAction,
   scanAction,
+  sessionsAction,
   viewerAction,
   type ActionContext,
+  type ActionResult,
+  type AuthAction,
+  type PrActionParams,
 } from "./actions.ts";
 import type { ConfidenceFilter, ExecHost } from "./types.ts";
 import { DEFAULT_VIEWER_ADDR, stopViewer } from "./modes.ts";
@@ -89,13 +96,18 @@ function actionContext(
   pi: ExtensionAPI,
   ctx: { cwd: string; ui: ActionContext["ui"] },
   signal?: AbortSignal,
+  onUpdate?: AgentToolUpdateCallback,
 ): ActionContext {
   return {
     host: streamHost(pi),
     cwd: ctx.cwd,
     ui: ctx.ui,
     ...(signal !== undefined ? { signal } : {}),
-    onProgress: (message: string) => ctx.ui?.setStatus("ocr", message),
+    onProgress: (message: string) => {
+      ctx.ui?.setStatus("ocr", message);
+      // The model sees the same status text the user does, while the call runs.
+      onUpdate?.({ content: [{ type: "text", text: message }], details: {} });
+    },
   };
 }
 
@@ -103,7 +115,8 @@ const progressTo = (
   pi: ExtensionAPI,
   ctx: ExtensionToolContext,
   signal: AbortSignal | undefined,
-): ActionContext => actionContext(pi, ctx, signal);
+  onUpdate?: AgentToolUpdateCallback,
+): ActionContext => actionContext(pi, ctx, signal, onUpdate);
 
 const commandContext = (pi: ExtensionAPI, ctx: ExtensionCommandContext): ActionContext =>
   actionContext(pi, ctx);
@@ -147,6 +160,8 @@ async function ensureToolchain(
     if (!ocr.available)
       return `Install finished but \`ocr\` still cannot run: ${ocr.message ?? "unknown error"}. ${INSTALL_HINT}`;
   }
+  // An installed version outside the supported range needs an upgrade, not an install.
+  if (ocr.supported === false) return ocrVersionBlocker(ocr.message);
 
   if (needGit) {
     const git = await probeGit(pi, ctx.cwd);
@@ -154,6 +169,53 @@ async function ensureToolchain(
     if (git.supported !== true) return `git >= 2.41 is required. ${git.message ?? ""}`;
   }
   return undefined;
+}
+
+const GIT_REQUIREMENT = ">= 2.41";
+
+function ocrVersionBlocker(message: string | undefined): string {
+  return `${message ?? "The installed ocr version is not supported."} Upgrade ocr to >=1.14 <2, then retry.`;
+}
+
+/**
+ * Side-effect-free precheck for tools: no install prompt, no UI. Returns the
+ * readable error when a prerequisite is missing, or `undefined` when ready.
+ */
+export async function toolPrecheck(
+  pi: ExtensionAPI,
+  cwd: string,
+  needGit: boolean,
+): Promise<ToolReturn | undefined> {
+  const probe = await probeOcr(pi, cwd);
+  if (!probe.available)
+    return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+  if (probe.supported === false) return result(ocrVersionBlocker(probe.message), { probe }, true);
+
+  if (needGit) {
+    const git = await probeGit(pi, cwd);
+    if (!git.available)
+      return result(
+        `git ${GIT_REQUIREMENT} is required for this tool but git could not be run: ${git.message ?? "unknown error"}. Install git ${GIT_REQUIREMENT} or upgrade it, then retry.`,
+        { probe, git },
+        true,
+      );
+    if (git.supported !== true)
+      return result(
+        `${git.message ?? "git is older than required."} This tool needs git ${GIT_REQUIREMENT}; upgrade git and retry.`,
+        { probe, git },
+        true,
+      );
+  }
+  return undefined;
+}
+
+/** Time an action call so tool details carry a uniform `elapsedMs`. */
+async function timedAction(
+  run: () => Promise<ActionResult>,
+): Promise<{ outcome: ActionResult; elapsedMs: number }> {
+  const started = performance.now();
+  const outcome = await run();
+  return { outcome, elapsedMs: Math.round(performance.now() - started) };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -205,6 +267,8 @@ const ReviewSchema = Type.Object({
   preview: Type.Optional(Type.Boolean({ description: "List reviewable files only; no LLM call." })),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
+  sarif: Type.Optional(Type.String({ description: "Write findings as SARIF 2.1.0 at this path." })),
+  saveMd: Type.Optional(Type.String({ description: "Write the Markdown report at this path." })),
   interactive: Type.Optional(
     Type.Boolean({ description: "Open the findings navigator after the review." }),
   ),
@@ -241,6 +305,8 @@ const ScanSchema = Type.Object({
   noPlan: Type.Optional(Type.Boolean({ description: "Skip the per-file PLAN_TASK pre-pass." })),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
+  sarif: Type.Optional(Type.String({ description: "Write findings as SARIF 2.1.0 at this path." })),
+  saveMd: Type.Optional(Type.String({ description: "Write the Markdown report at this path." })),
   interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator." })),
 });
 
@@ -261,6 +327,12 @@ const FixSchema = Type.Object({
     Type.Boolean({ description: "Also apply medium/low findings (default false)." }),
   ),
   dryRun: Type.Optional(Type.Boolean({ description: "Report edits without writing files." })),
+  apply: Type.Optional(
+    Type.Boolean({
+      description:
+        "Write the fixes. Omitted/false returns a plan only; set true after the user agrees.",
+    }),
+  ),
   output: Type.Optional(Type.String({ description: "Keep the full JSON result at this path." })),
   interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator." })),
 });
@@ -286,6 +358,11 @@ const LoopSchema = Type.Object({
   ),
   includeLowConfidence: Type.Optional(
     Type.Boolean({ description: "Also fix medium/low findings." }),
+  ),
+  apply: Type.Optional(
+    Type.Boolean({
+      description: "Required to run: the loop writes fixes. Set true only after the user agrees.",
+    }),
   ),
   confidence: Confidence,
   output: Type.Optional(Type.String({ description: "Keep the final JSON result at this path." })),
@@ -360,6 +437,19 @@ const PrSchema = Type.Object({
   interactive: Type.Optional(Type.Boolean({ description: "Open the findings navigator." })),
 });
 
+const AUTH_ACTIONS: readonly AuthAction[] = ["status", "login", "providers", "models"];
+
+/** `/ocr-auth` takes one read-only action; login is printed, never executed. */
+export const AUTH_FLAGS: FlagTable = {
+  "--action": { key: "action", type: "string", values: [...AUTH_ACTIONS] },
+};
+
+/** `/ocr-setup` is a doctor: no flags, no writes, no installs. */
+export const SETUP_FLAGS: FlagTable = {};
+
+/** `/ocr-sessions` selects from saved sessions; the review path resumes it. */
+export const SESSIONS_FLAGS: FlagTable = {};
+
 type ReviewArgs = Static<typeof ReviewSchema>;
 type DelegateArgs = Static<typeof DelegateSchema>;
 type ScanArgs = Static<typeof ScanSchema>;
@@ -397,17 +487,18 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Run Open Code Review (ocr) on workspace changes, a ref range or a single commit. Returns a concise severity-ranked summary plus structured findings. Use preview:true for a no-LLM file list.",
     parameters: ReviewSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as ReviewArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await reviewAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      const { outcome, elapsedMs } = await timedAction(() =>
+        reviewAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -417,17 +508,18 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Delegation mode: use ocr's deterministic file discovery, diff/range resolution and rule resolution, then review with THIS session's model. No separate ocr model or API key is needed. Returns a review packet to analyse.",
     parameters: DelegateSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as DelegateArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await delegateAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      const { outcome, elapsedMs } = await timedAction(() =>
+        delegateAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -437,17 +529,18 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Scan whole files (no diff required) with Open Code Review. Supports path scoping, effort-free full-repo scans, excludes and JSON output.",
     parameters: ScanSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as ScanArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await scanAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      const { outcome, elapsedMs } = await timedAction(() =>
+        scanAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -457,17 +550,35 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Review or scan, then apply ocr's proposed replacements in the workspace. High/critical findings only by default; ambiguous or missing `existing_code` matches are skipped and reported.",
     parameters: FixSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as FixArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await fixAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      // A tool call is model-initiated: never write on the model's say-so alone.
+      // A plan is the default; `apply: true` is the explicit opt-in.
+      const apply = args.apply === true;
+      if (apply && ctx.ui !== undefined) {
+        const approved = await ctx.ui.confirm(
+          "Apply OCR fixes?",
+          "Write ocr's proposed replacements to the workspace?",
+        );
+        if (!approved) {
+          return result(
+            "Fix cancelled: no files were written.",
+            { dryRun: true, applied: 0 },
+            false,
+          );
+        }
+      }
+      const { outcome, elapsedMs } = await timedAction(() =>
+        fixAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+          dryRun: !apply || args.dryRun === true,
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -477,17 +588,39 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Adversarial fix-and-re-review loop: review/scan, apply high-confidence fixes, re-review, and verify previous findings are resolved with no regressions. Max 5 rounds.",
     parameters: LoopSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as LoopArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await loopAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      // The loop writes by design, so it needs an explicit opt-in from the caller.
+      if (args.apply !== true) {
+        return result(
+          "ocr_loop writes fixes and needs `apply: true`. Ask the user first, then retry; use ocr_review for a read-only pass.",
+          { apply: false },
+          true,
+        );
+      }
+      if (ctx.ui !== undefined) {
+        const approved = await ctx.ui.confirm(
+          "Run the fix loop?",
+          "Each round applies high-confidence fixes and re-reviews. Files in the workspace will change.",
+        );
+        if (!approved) {
+          return result(
+            "Loop cancelled: no files were written.",
+            { dryRun: true, applied: 0 },
+            false,
+          );
+        }
+      }
+      const { outcome, elapsedMs } = await timedAction(() =>
+        loopAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -499,9 +632,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     parameters: ViewerSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const args = params as ViewerArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      const blocked = await toolPrecheck(pi, ctx.cwd, false);
+      if (blocked !== undefined) return blocked;
       const action = args.action ?? "start";
       const addr = args.addr ?? DEFAULT_VIEWER_ADDR;
       const outcome = await viewerAction({ host: pi, cwd: ctx.cwd, ui: ctx.ui }, args);
@@ -535,9 +667,8 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     parameters: RulesSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const args = params as RulesArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
+      const blocked = await toolPrecheck(pi, ctx.cwd, false);
+      if (blocked !== undefined) return blocked;
       const outcome = await rulesAction({ host: pi, cwd: ctx.cwd, ui: ctx.ui }, args);
       return result(outcome.text, outcome.details, outcome.isError);
     },
@@ -549,17 +680,18 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description:
       "Review a GitHub PR or GitLab MR: resolve refs with gh/glab, run ocr on base…head with the PR title/body as context, format line-level comments, and post only after explicit confirmation.",
     parameters: PrSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const args = params as PrArgs;
-      const probe = await probeOcr(pi, ctx.cwd);
-      if (!probe.available)
-        return result(`ocr is not installed or not runnable. ${INSTALL_HINT}`, { probe }, true);
-      const outcome = await prAction(progressTo(pi, ctx, signal), {
-        ...args,
-        confidence: confidenceOf(args),
-      });
+      const blocked = await toolPrecheck(pi, ctx.cwd, true);
+      if (blocked !== undefined) return blocked;
+      const { outcome, elapsedMs } = await timedAction(() =>
+        prAction(progressTo(pi, ctx, signal, onUpdate), {
+          ...args,
+          confidence: confidenceOf(args),
+        }),
+      );
       ctx.ui.setStatus("ocr", undefined);
-      return result(outcome.text, outcome.details, outcome.isError);
+      return result(outcome.text, { ...outcome.details, elapsedMs }, outcome.isError);
     },
   });
 
@@ -567,15 +699,18 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
 
   const usage: Record<string, string> = {
     review:
-      "/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort low|medium|high] [--confidence high|all] [--progress off|phases|detail] [--preview] [--interactive]",
+      "/ocr-review [--from ref] [--to ref] [-c sha] [-b context] [--effort low|medium|high] [--confidence high|all] [--progress off|phases|detail] [--sarif out.sarif] [--save-md out.md] [--preview] [--interactive]",
     delegate: "/ocr-review-delegate [--from ref] [--to ref] [-c sha] [--confidence high|all]",
-    scan: "/ocr-scan [--path a,b] [--repo dir] [--batch none|by-language|by-directory] [--confidence high|all] [--progress off|phases|detail] [--preview] [--interactive]",
+    scan: "/ocr-scan [--path a,b] [--repo dir] [--batch none|by-language|by-directory] [--confidence high|all] [--progress off|phases|detail] [--sarif out.sarif] [--save-md out.md] [--preview] [--interactive]",
     fix: "/ocr-fix [scope flags] [--path a,b] [--scan] [--include-low-confidence] [--dry-run] [--progress off|phases|detail] [--interactive]",
     loop: "/ocr-loop [scope flags] [--max-rounds 1..5] [--no-stop-on-clean] [--progress off|phases|detail] [--interactive]",
     config: "/ocr-config [show|set|unset|test] [key] [value] [--reveal]",
     rules: "/ocr-rules [check <paths…>|scaffold] [--scope project|global] [--overwrite]",
     viewer: "/ocr-viewer [--addr host:port] [--open auto|always|never] [--stop]",
     pr: "/ocr-pr <number|url> [--post] [--confidence high|all] [--effort low|medium|high]",
+    setup: "/ocr-setup",
+    auth: "/ocr-auth [status|login|providers|models]",
+    sessions: "/ocr-sessions",
   };
 
   function withHelp(table: FlagTable): FlagTable {
@@ -595,12 +730,13 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       emit(pi, `\`\`\`\n${usage[name] ?? ""}\n\`\`\``);
       return;
     }
-    if (parsed.errors.length > 0) {
+    const flagErrors = [...parsed.errors, ...unsupportedFlagErrors(name, parsed.flags)];
+    if (flagErrors.length > 0) {
       emit(
         pi,
         [
           `**Invalid arguments:**`,
-          ...parsed.errors.map((e) => `- ${e}`),
+          ...flagErrors.map((e) => `- ${e}`),
           "",
           "```",
           usage[name] ?? "",
@@ -609,12 +745,36 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       );
       return;
     }
-    const needsGit = name !== "config" && name !== "rules" && name !== "viewer";
-    const blocked = await ensureToolchain(pi, ctx, needsGit);
-    if (blocked !== undefined) {
-      ctx.ui.notify("Open Code Review is not ready.", "error");
-      emit(pi, blocked);
+    // A path positional is a routing mistake, not background context. Answer before
+    // any toolchain prompt so `/ocr src/auth.ts` never asks to install ocr first.
+    const misrouted =
+      name === "review" ? misroutedPath(parsed.positionals, parsed.flags) : undefined;
+    if (misrouted !== undefined) {
+      const command = `/ocr-scan --path ${quoteForCommand(misrouted)}`;
+      ctx.ui.notify("Use /ocr-scan for a path.", "info");
+      emit(
+        pi,
+        [
+          "That looks like a path. Use `/ocr-scan --path <path>` to review the whole file.",
+          "",
+          `\`${command}\``,
+        ].join("\n"),
+        { hint: "path-misroute", path: misrouted, command },
+      );
       return;
+    }
+
+    // The doctor and the auth helpers report gaps themselves; prompting to install
+    // (or blocking on git) would turn a read-only diagnostic into a wizard.
+    if (name !== "setup" && name !== "auth") {
+      const needsGit =
+        name !== "config" && name !== "rules" && name !== "viewer" && name !== "sessions";
+      const blocked = await ensureToolchain(pi, ctx, needsGit);
+      if (blocked !== undefined) {
+        ctx.ui.notify("Open Code Review is not ready.", "error");
+        emit(pi, blocked);
+        return;
+      }
     }
     const mctx = commandContext(pi, ctx);
     const flags = parsed.flags;
@@ -647,6 +807,30 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
         });
         break;
       }
+      case "setup": {
+        outcome = await doctorAction(mctx);
+        break;
+      }
+      case "auth": {
+        const positional = parsed.positionals[0];
+        const action = (stringFlag(flags, "action") ?? positional ?? "status") as
+          | AuthAction
+          | string;
+        if (!AUTH_ACTIONS.includes(action as AuthAction)) {
+          outcome = {
+            text: `Unknown auth action "${action}".\n\n\`${usage.auth ?? ""}\``,
+            details: { action },
+            isError: true,
+          };
+          break;
+        }
+        outcome = await authAction(mctx, { action: action as AuthAction });
+        break;
+      }
+      case "sessions": {
+        outcome = await sessionsAction(mctx);
+        break;
+      }
       case "delegate": {
         outcome = await delegateAction(mctx, {
           ...delegateParamsFrom(flags),
@@ -670,28 +854,20 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
         break;
       }
       case "fix": {
+        const fix = fixParamsFrom(flags);
         outcome = await fixAction(mctx, {
-          ...reviewParamsFrom(flags),
-          ...(stringFlag(flags, "path") !== undefined ? { path: stringFlag(flags, "path") } : {}),
-          ...(boolFlag(flags, "scan") ? { scan: true } : {}),
-          ...(boolFlag(flags, "dryRun") ? { dryRun: true } : {}),
-          ...(boolFlag(flags, "confidenceAll") ? { includeLowConfidence: true } : {}),
+          ...fix,
+          ...(confidence === "all" ? { includeLowConfidence: true } : {}),
           confidence,
           interactive,
         });
         break;
       }
       case "loop": {
-        const mode = stringFlag(flags, "mode");
+        const loop = loopParamsFrom(flags);
         outcome = await loopAction(mctx, {
-          ...reviewParamsFrom(flags),
-          ...(stringFlag(flags, "path") !== undefined ? { path: stringFlag(flags, "path") } : {}),
-          ...(mode === "scan" || mode === "review" ? { mode } : {}),
-          ...(numberFlag(flags, "maxRounds") !== undefined
-            ? { maxRounds: numberFlag(flags, "maxRounds") }
-            : {}),
-          stopOnClean: !boolFlag(flags, "noStopOnClean"),
-          ...(boolFlag(flags, "confidenceAll") ? { includeLowConfidence: true } : {}),
+          ...loop,
+          ...(confidence === "all" ? { includeLowConfidence: true } : {}),
           confidence,
           interactive,
         });
@@ -717,7 +893,11 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
       }
       case "rules": {
         const positional = parsed.positionals;
-        const action = (stringFlag(flags, "action") ?? positional[0]) as
+        // A bare path is a thing to check, not a subcommand: `/ocr-rules src/a.ts` used to
+        // read "src/a.ts" as the action and scaffold a rule file instead of checking.
+        const first = positional[0];
+        const positionalAction = first === "check" || first === "scaffold" ? first : undefined;
+        const action = (stringFlag(flags, "action") ?? positionalAction) as
           | "check"
           | "scaffold"
           | undefined;
@@ -767,16 +947,13 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
           break;
         }
         assertSafePath("PR/MR", ref);
-        const effort = stringFlag(flags, "effort");
         const extraContext = parsed.positionals.slice(1).join(" ").trim();
         const background = stringFlag(flags, "background") ?? extraContext;
         outcome = await prAction(mctx, {
           ref,
-          post: boolFlag(flags, "post"),
-          confidence,
-          ...(effort === "low" || effort === "medium" || effort === "high" ? { effort } : {}),
+          ...prParamsFrom(flags),
           ...(background.length > 0 ? { background } : {}),
-          ...(stringFlag(flags, "repo") !== undefined ? { repo: stringFlag(flags, "repo") } : {}),
+          confidence,
           interactive,
         });
         break;
@@ -811,9 +988,23 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
   }
 
   pi.registerCommand("ocr", {
-    description: "Open Code Review router: review, scan, fix, loop, config, rules, viewer, pr",
+    description:
+      "Open Code Review router: review, scan, fix, loop, config, rules, viewer, pr, setup, auth, sessions",
     handler: async (args, ctx) => {
-      const tokens = tokenize(args);
+      const tokenErrors: string[] = [];
+      const tokens = tokenize(args, tokenErrors);
+      if (tokenErrors.length > 0) {
+        emit(
+          pi,
+          [
+            "**Invalid arguments:**",
+            ...tokenErrors.map((error) => `- ${error}`),
+            "",
+            "Check the quoting and try again.",
+          ].join("\n"),
+        );
+        return;
+      }
       if (tokens.length === 0) {
         emit(
           pi,
@@ -829,6 +1020,9 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
             usage.rules,
             usage.viewer,
             usage.pr,
+            usage.setup,
+            usage.auth,
+            usage.sessions,
             "```",
             "",
             "Natural language works too: `/ocr review src/auth focusing on auth bypass and race conditions`.",
@@ -846,6 +1040,9 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
         viewer: VIEWER_FLAGS,
         pr: PR_FLAGS,
         delegate: DELEGATE_FLAGS,
+        setup: SETUP_FLAGS,
+        auth: AUTH_FLAGS,
+        sessions: SESSIONS_FLAGS,
       };
 
       const known = [
@@ -858,6 +1055,9 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
         "viewer",
         "pr",
         "delegate",
+        "setup",
+        "auth",
+        "sessions",
       ];
       const first = tokens[0] ?? "";
       const sub = known.includes(first) ? first : inferSubcommand(args);
@@ -904,17 +1104,73 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
     description: "Review a GitHub PR / GitLab MR and optionally post line-level comments",
     handler: runCommand("pr", PR_FLAGS),
   });
+  pi.registerCommand("ocr-setup", {
+    description: "Read-only readiness check: ocr, git, auth, config and rule file",
+    handler: runCommand("setup", SETUP_FLAGS),
+  });
+  pi.registerCommand("ocr-auth", {
+    description: "Inspect OCR auth state, print the login command, or list providers/models",
+    handler: runCommand("auth", AUTH_FLAGS),
+  });
+  pi.registerCommand("ocr-sessions", {
+    description: "Pick a saved review session and resume it through the review path",
+    handler: runCommand("sessions", SESSIONS_FLAGS),
+  });
 }
 
 /* -------------------------------------------------------------------------- */
 /* Flag → parameter conversion                                               */
 /* -------------------------------------------------------------------------- */
 
-function looksLikePath(value: string): boolean {
-  return value.length > 0 && !/\s/.test(value) && /[/.]/.test(value);
+const FILE_EXTENSION_RE =
+  /\.(?:[cm]?[jt]sx?|jsonc?|mdx?|py|go|rs|java|kt|kts|rb|php|cs|css|s[ac]ss|html?|ya?ml|toml|sh|bash|zsh|fish|sql|vue|svelte|swift|m|mm|[ch]|cc|cpp|hpp|lua|r|exs?|erl|hrl|dart|scala|clj[sc]?|tf|hcl|proto|graphql|gql|xml|ini|conf|env)$/iu;
+
+/**
+ * A value the user most likely meant as a file path. Separators win even when
+ * the path contains spaces; a trailing source extension or `file:line` counts too.
+ */
+export function looksLikePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return false;
+  if (/[/\\]/u.test(trimmed)) return true;
+  if (/^\.{1,2}$/u.test(trimmed)) return true;
+  if (/^[A-Za-z]:[\\/]/u.test(trimmed)) return true;
+  if (FILE_EXTENSION_RE.test(trimmed)) return true;
+  if (/^[^\s:]+:\d+(?::\d+)?$/u.test(trimmed)) return true;
+  return false;
 }
 
-function reviewParamsFrom(flags: ParsedFlags["flags"]): ReviewParams {
+/**
+ * A review positional that is really a path. Explicit `--from`/`--to`/`--commit`
+ * scope wins, because `/ocr review --from main src/auth.ts` is a legitimate ref
+ * range whose paths are just context.
+ */
+function misroutedPath(
+  positionals: readonly string[],
+  flags: ParsedFlags["flags"],
+): string | undefined {
+  if (
+    stringFlag(flags, "from") !== undefined ||
+    stringFlag(flags, "to") !== undefined ||
+    stringFlag(flags, "commit") !== undefined
+  ) {
+    return undefined;
+  }
+  const first = positionals[0];
+  if (first === undefined || !looksLikePath(first)) return undefined;
+  if (positionals.length === 1) return first;
+  // `src/my file.ts` arrives as two positionals; rejoin only when every part is path-like.
+  return positionals.every((part) => looksLikePath(part)) ? positionals.join(" ") : first;
+}
+
+/** Display-only quoting for the corrected command; nothing here is executed. */
+function quoteForCommand(value: string): string {
+  // oxlint-disable-next-line no-control-regex
+  const clean = value.replace(/[\r\n\u0000-\u001f]/gu, " ").trim();
+  return /\s/u.test(clean) ? `"${clean.replaceAll('"', "'")}"` : clean;
+}
+
+export function reviewParamsFrom(flags: ParsedFlags["flags"]): ReviewParams {
   const from = stringFlag(flags, "from");
   const to = stringFlag(flags, "to");
   const commit = stringFlag(flags, "commit");
@@ -930,6 +1186,12 @@ function reviewParamsFrom(flags: ParsedFlags["flags"]): ReviewParams {
   const backgroundFile = stringFlag(flags, "backgroundFile");
   const concurrency = numberFlag(flags, "concurrency");
   const timeout = numberFlag(flags, "timeout");
+  const maxTokens = numberFlag(flags, "maxTokens");
+  const maxTokensBudget = numberFlag(flags, "maxTokensBudget");
+  const sarif = stringFlag(flags, "sarif");
+  const saveMd = stringFlag(flags, "saveMd");
+  const maxTools = numberFlag(flags, "maxTools");
+  const maxGitProcs = numberFlag(flags, "maxGitProcs");
   return {
     progress: detailFlag(flags) ?? "phases",
     ...(from !== undefined ? { from } : {}),
@@ -947,16 +1209,24 @@ function reviewParamsFrom(flags: ParsedFlags["flags"]): ReviewParams {
     ...(effort === "low" || effort === "medium" || effort === "high" ? { effort } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxTokensBudget !== undefined ? { maxTokensBudget } : {}),
+    ...(sarif !== undefined ? { sarif } : {}),
+    ...(saveMd !== undefined ? { saveMd } : {}),
+    ...(maxTools !== undefined ? { maxTools } : {}),
+    ...(maxGitProcs !== undefined ? { maxGitProcs } : {}),
     ...(boolFlag(flags, "analysis") ? { analysis: true } : {}),
+    ...(boolFlag(flags, "noFilter") ? { noFilter: true } : {}),
     ...(boolFlag(flags, "preview") ? { preview: true } : {}),
   };
 }
 
-function delegateParamsFrom(flags: ParsedFlags["flags"]): DelegateParams {
+export function delegateParamsFrom(flags: ParsedFlags["flags"]): DelegateParams {
   const from = stringFlag(flags, "from");
   const to = stringFlag(flags, "to");
   const commit = stringFlag(flags, "commit");
   const background = stringFlag(flags, "background");
+  const backgroundFile = stringFlag(flags, "backgroundFile");
   const repo = stringFlag(flags, "repo");
   const exclude = stringFlag(flags, "exclude");
   const rule = stringFlag(flags, "rule");
@@ -966,6 +1236,7 @@ function delegateParamsFrom(flags: ParsedFlags["flags"]): DelegateParams {
     ...(to !== undefined ? { to } : {}),
     ...(commit !== undefined ? { commit } : {}),
     ...(background !== undefined ? { background } : {}),
+    ...(backgroundFile !== undefined ? { backgroundFile } : {}),
     ...(repo !== undefined ? { repo } : {}),
     ...(exclude !== undefined ? { exclude } : {}),
     ...(rule !== undefined ? { rule } : {}),
@@ -973,10 +1244,11 @@ function delegateParamsFrom(flags: ParsedFlags["flags"]): DelegateParams {
   };
 }
 
-function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
+export function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
   const path = stringFlag(flags, "path");
   const repo = stringFlag(flags, "repo");
   const background = stringFlag(flags, "background");
+  const backgroundFile = stringFlag(flags, "backgroundFile");
   const exclude = stringFlag(flags, "exclude");
   const rule = stringFlag(flags, "rule");
   const output = stringFlag(flags, "output");
@@ -985,12 +1257,19 @@ function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
   const provider = stringFlag(flags, "provider");
   const concurrency = numberFlag(flags, "concurrency");
   const timeout = numberFlag(flags, "timeout");
+  const maxTokens = numberFlag(flags, "maxTokens");
+  const maxTokensBudget = numberFlag(flags, "maxTokensBudget");
+  const sarif = stringFlag(flags, "sarif");
+  const saveMd = stringFlag(flags, "saveMd");
+  const maxTools = numberFlag(flags, "maxTools");
+  const maxGitProcs = numberFlag(flags, "maxGitProcs");
   const batch = stringFlag(flags, "batch");
   return {
     progress: detailFlag(flags) ?? "phases",
     ...(path !== undefined ? { path } : {}),
     ...(repo !== undefined ? { repo } : {}),
     ...(background !== undefined ? { background } : {}),
+    ...(backgroundFile !== undefined ? { backgroundFile } : {}),
     ...(exclude !== undefined ? { exclude } : {}),
     ...(rule !== undefined ? { rule } : {}),
     ...(output !== undefined ? { output } : {}),
@@ -999,8 +1278,230 @@ function scanParamsFrom(flags: ParsedFlags["flags"]): ScanParams {
     ...(provider !== undefined ? { provider } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxTokensBudget !== undefined ? { maxTokensBudget } : {}),
+    ...(sarif !== undefined ? { sarif } : {}),
+    ...(saveMd !== undefined ? { saveMd } : {}),
+    ...(maxTools !== undefined ? { maxTools } : {}),
+    ...(maxGitProcs !== undefined ? { maxGitProcs } : {}),
     ...(boolFlag(flags, "preview") ? { preview: true } : {}),
     ...(batch === "none" || batch === "by-language" || batch === "by-directory" ? { batch } : {}),
     ...(boolFlag(flags, "noPlan") ? { noPlan: true } : {}),
+    ...(boolFlag(flags, "noDedup") ? { noDedup: true } : {}),
+    ...(boolFlag(flags, "noSummary") ? { noSummary: true } : {}),
   };
+}
+
+export interface FixFlagParams extends ReviewParams {
+  path?: string;
+  scan?: boolean;
+  dryRun?: boolean;
+  includeLowConfidence?: boolean;
+}
+
+export function fixParamsFrom(flags: ParsedFlags["flags"]): FixFlagParams {
+  const path = stringFlag(flags, "path");
+  return {
+    ...reviewParamsFrom(flags),
+    ...(path !== undefined ? { path } : {}),
+    ...(boolFlag(flags, "scan") ? { scan: true } : {}),
+    ...(boolFlag(flags, "dryRun") ? { dryRun: true } : {}),
+    ...(boolFlag(flags, "includeLowConfidence") ? { includeLowConfidence: true } : {}),
+  };
+}
+
+export interface LoopFlagParams extends ReviewParams {
+  mode?: "review" | "scan";
+  path?: string;
+  maxRounds?: number;
+  stopOnClean?: boolean;
+  includeLowConfidence?: boolean;
+}
+
+export function loopParamsFrom(flags: ParsedFlags["flags"]): LoopFlagParams {
+  const mode = stringFlag(flags, "mode");
+  const path = stringFlag(flags, "path");
+  const maxRounds = numberFlag(flags, "maxRounds");
+  return {
+    ...reviewParamsFrom(flags),
+    // `--scan` is shared with fix; here it selects the finding source.
+    ...(boolFlag(flags, "scan") && mode === undefined ? { mode: "scan" as const } : {}),
+    ...(mode === "scan" || mode === "review" ? { mode } : {}),
+    ...(path !== undefined ? { path } : {}),
+    ...(maxRounds !== undefined ? { maxRounds } : {}),
+    ...(boolFlag(flags, "noStopOnClean") ? { stopOnClean: false } : {}),
+    ...(boolFlag(flags, "includeLowConfidence") ? { includeLowConfidence: true } : {}),
+  };
+}
+
+export function prParamsFrom(flags: ParsedFlags["flags"]): Omit<PrActionParams, "ref"> {
+  const background = stringFlag(flags, "background");
+  const backgroundFile = stringFlag(flags, "backgroundFile");
+  const repo = stringFlag(flags, "repo");
+  const concurrency = numberFlag(flags, "concurrency");
+  const timeout = numberFlag(flags, "timeout");
+  const effort = stringFlag(flags, "effort");
+  const model = stringFlag(flags, "model");
+  const provider = stringFlag(flags, "provider");
+  const exclude = stringFlag(flags, "exclude");
+  const resume = stringFlag(flags, "resume");
+  const rule = stringFlag(flags, "rule");
+  const maxGitProcs = numberFlag(flags, "maxGitProcs");
+  const output = stringFlag(flags, "output");
+  return {
+    ...(boolFlag(flags, "post") ? { post: true } : {}),
+    ...(background !== undefined ? { background } : {}),
+    ...(backgroundFile !== undefined ? { backgroundFile } : {}),
+    ...(repo !== undefined ? { repo } : {}),
+    ...(concurrency !== undefined ? { concurrency } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
+    ...(effort === "low" || effort === "medium" || effort === "high" ? { effort } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(exclude !== undefined ? { exclude } : {}),
+    ...(resume !== undefined ? { resume } : {}),
+    ...(rule !== undefined ? { rule } : {}),
+    ...(maxGitProcs !== undefined ? { maxGitProcs } : {}),
+    ...(output !== undefined ? { output } : {}),
+  };
+}
+
+/**
+ * Table flags a mapper intentionally does not return. `reason` explains where the
+ * flag goes instead; `reject` is the readable error shown when the value cannot be
+ * honoured at all. tests/flags.test.ts fails if a table flag is neither mapped nor
+ * listed here, so a new flag cannot be silently dropped.
+ */
+export interface FlagExemption {
+  reason: string;
+  reject?: string;
+}
+
+const REVIEW_DISPATCH: Record<string, FlagExemption> = {
+  confidence: { reason: "read by dispatchCommand as the finding filter" },
+  confidenceAll: { reason: "translated into --confidence all by dispatchCommand" },
+  interactive: { reason: "read by dispatchCommand as the findings navigator toggle" },
+  noInteractive: { reason: "read by dispatchCommand to disable the navigator toggle" },
+};
+
+export const FLAG_EXEMPTIONS: Record<string, Record<string, FlagExemption>> = {
+  review: REVIEW_DISPATCH,
+  scan: {
+    ...REVIEW_DISPATCH,
+    from: {
+      reason: "scan covers whole files, not a ref range",
+      reject:
+        "--from is not supported by /ocr-scan; it scans whole files. Use /ocr-review for a ref range.",
+    },
+    to: {
+      reason: "scan covers whole files, not a ref range",
+      reject:
+        "--to is not supported by /ocr-scan; it scans whole files. Use /ocr-review for a ref range.",
+    },
+    commit: {
+      reason: "scan covers whole files, not a single commit",
+      reject:
+        "--commit is not supported by /ocr-scan; it scans whole files. Use /ocr-review --commit.",
+    },
+    effort: {
+      reason: "ocr scan has no effort preset",
+      reject: "--effort is not supported by /ocr-scan; use /ocr-review or /ocr-loop instead.",
+    },
+  },
+  fix: {
+    ...REVIEW_DISPATCH,
+    sarif: {
+      reason: "fix writes edits; exports belong to the review/scan surfaces",
+      reject: "--sarif is not supported by /ocr-fix; run /ocr-review --sarif after fixing.",
+    },
+    saveMd: {
+      reason: "fix writes edits; exports belong to the review/scan surfaces",
+      reject: "--save-md is not supported by /ocr-fix; run /ocr-review --save-md after fixing.",
+    },
+  },
+  loop: {
+    ...REVIEW_DISPATCH,
+    sarif: {
+      reason: "loop writes edits; exports belong to the review/scan surfaces",
+      reject: "--sarif is not supported by /ocr-loop; run /ocr-review --sarif after the loop.",
+    },
+    saveMd: {
+      reason: "loop writes edits; exports belong to the review/scan surfaces",
+      reject: "--save-md is not supported by /ocr-loop; run /ocr-review --save-md after the loop.",
+    },
+    noStopOnClean: { reason: "inverted into stopOnClean by loopParamsFrom" },
+    scan: { reason: "translated into mode=scan by loopParamsFrom" },
+  },
+  pr: {
+    ...REVIEW_DISPATCH,
+    from: {
+      reason: "the PR/MR ref determines the range",
+      reject: "--from is not supported by /ocr-pr; the PR/MR number or URL determines the range.",
+    },
+    to: {
+      reason: "the PR/MR ref determines the range",
+      reject: "--to is not supported by /ocr-pr; the PR/MR number or URL determines the range.",
+    },
+    commit: {
+      reason: "the PR/MR ref determines the range",
+      reject: "--commit is not supported by /ocr-pr; the PR/MR number or URL determines the range.",
+    },
+  },
+  delegate: {
+    confidence: { reason: "read by dispatchCommand as the finding filter" },
+    confidenceAll: { reason: "translated into --confidence all by dispatchCommand" },
+    concurrency: {
+      reason: "delegate only runs deterministic ocr discovery",
+      reject:
+        "--concurrency is not supported by /ocr-review-delegate; the review runs on this session's model.",
+    },
+    timeout: {
+      reason: "delegate only runs deterministic ocr discovery",
+      reject:
+        "--timeout is not supported by /ocr-review-delegate; the review runs on this session's model.",
+    },
+    effort: {
+      reason: "delegate only runs deterministic ocr discovery",
+      reject:
+        "--effort is not supported by /ocr-review-delegate; the review runs on this session's model.",
+    },
+    model: {
+      reason: "the review uses this session's model",
+      reject:
+        "--model is not supported by /ocr-review-delegate; the review runs on this session's model.",
+    },
+    provider: {
+      reason: "the review uses this session's provider",
+      reject:
+        "--provider is not supported by /ocr-review-delegate; the review runs on this session's model.",
+    },
+    resume: {
+      reason: "delegate has no ocr session to resume",
+      reject: "--resume is not supported by /ocr-review-delegate; it has no review session.",
+    },
+    output: {
+      reason: "delegate returns a packet, not ocr JSON",
+      reject:
+        "--output is not supported by /ocr-review-delegate; it returns the review packet inline.",
+    },
+    interactive: {
+      reason: "delegate returns a packet for this session's model",
+      reject: "--interactive is not supported by /ocr-review-delegate.",
+    },
+    noInteractive: {
+      reason: "delegate returns a packet for this session's model",
+      reject: "--no-interactive is not supported by /ocr-review-delegate.",
+    },
+  },
+};
+
+/** Errors for flags a command's table accepts only to explain why they cannot be used. */
+export function unsupportedFlagErrors(command: string, flags: ParsedFlags["flags"]): string[] {
+  const exemptions = FLAG_EXEMPTIONS[command];
+  if (exemptions === undefined) return [];
+  const errors: string[] = [];
+  for (const [key, exemption] of Object.entries(exemptions)) {
+    if (exemption.reject !== undefined && flags[key] !== undefined) errors.push(exemption.reject);
+  }
+  return errors;
 }

@@ -6,6 +6,7 @@
  * written to a file so large reviews cannot be truncated by stdout limits.
  */
 
+import type { Stats } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -127,7 +128,6 @@ function pushInt(
 export const EFFORTS: readonly Effort[] = ["low", "medium", "high"];
 export type BatchStrategy = "none" | "by-language" | "by-directory";
 export const BATCH_STRATEGIES: readonly BatchStrategy[] = ["none", "by-language", "by-directory"];
-export const FORMATS = ["text", "json", "sarif"] as const;
 export const VIEWER_OPEN = ["auto", "always", "never"] as const;
 
 /* -------------------------------------------------------------------------- */
@@ -159,6 +159,10 @@ export interface ReviewParams {
   output?: string;
   /** How much of ocr's stderr progress stream to surface. */
   progress?: ProgressDetail;
+  /** Write findings as SARIF 2.1.0 at this path. */
+  sarif?: string;
+  /** Write the severity-ranked Markdown report at this path. */
+  saveMd?: string;
 }
 
 export interface ScanParams {
@@ -186,11 +190,67 @@ export interface ScanParams {
   output?: string;
   /** How much of ocr's stderr progress stream to surface. */
   progress?: ProgressDetail;
+  /** Write findings as SARIF 2.1.0 at this path. */
+  sarif?: string;
+  /** Write the severity-ranked Markdown report at this path. */
+  saveMd?: string;
 }
 
 /* -------------------------------------------------------------------------- */
 /* Argument builders                                                          */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * Target and model options shared by `review` and `scan`, in one stable order.
+ * Both modes must accept the same set; add a flag here, never to one builder.
+ */
+interface RunScopeFlags {
+  background?: string;
+  backgroundFile?: string;
+  repo?: string;
+  concurrency?: number;
+  timeout?: number;
+  effort?: Effort;
+  model?: string;
+  provider?: string;
+  exclude?: string;
+  resume?: string;
+}
+
+function pushRunScope(
+  args: string[],
+  params: RunScopeFlags,
+  opts: { effort?: boolean } = {},
+): void {
+  pushString(args, "--background", params.background, "--background");
+  pushString(args, "--background-file", params.backgroundFile, "--background-file");
+  pushString(args, "--repo", params.repo, "--repo");
+  pushInt(args, "--concurrency", params.concurrency, 1, 64);
+  pushInt(args, "--timeout", params.timeout, 1, 1440);
+  if (opts.effort !== false) pushEnum(args, "--effort", params.effort, EFFORTS);
+  if (params.model !== undefined) args.push("--model", assertSafePath("--model", params.model));
+  if (params.provider !== undefined) {
+    args.push("--provider", assertSafePath("--provider", params.provider));
+  }
+  if (params.exclude !== undefined) {
+    args.push("--exclude", assertSafePath("--exclude", params.exclude));
+  }
+  if (params.resume !== undefined) {
+    args.push("--resume", assertRef("--resume", params.resume));
+  }
+}
+
+/** Close a JSON run the same way every time: format, audience and output file. */
+function pushJsonOutput(
+  args: string[],
+  outputFile: string | undefined,
+  output: string | undefined,
+  audience: OcrAudience,
+): void {
+  args.push("--format", "json", "--audience", audience);
+  const out = outputFile ?? output;
+  if (out !== undefined) args.push("--output", assertSafePath("--output", out));
+}
 
 /**
  * Build `ocr review ...` arguments.
@@ -215,22 +275,7 @@ export function buildReviewArgs(
   pushRef(args, "--to", params.to);
 
   if (params.preview === true) args.push("--preview");
-  pushString(args, "--background", params.background, "--background");
-  pushString(args, "--background-file", params.backgroundFile, "--background-file");
-  pushString(args, "--repo", params.repo, "--repo");
-  pushInt(args, "--concurrency", params.concurrency, 1, 64);
-  pushInt(args, "--timeout", params.timeout, 1, 1440);
-  pushEnum(args, "--effort", params.effort, EFFORTS);
-  if (params.model !== undefined) args.push("--model", assertSafePath("--model", params.model));
-  if (params.provider !== undefined) {
-    args.push("--provider", assertSafePath("--provider", params.provider));
-  }
-  if (params.exclude !== undefined) {
-    args.push("--exclude", assertSafePath("--exclude", params.exclude));
-  }
-  if (params.resume !== undefined) {
-    args.push("--resume", assertRef("--resume", params.resume));
-  }
+  pushRunScope(args, params);
   pushString(args, "--rule", params.rule, "--rule");
   if (params.analysis === true) args.push("--analysis");
   pushInt(args, "--max-tokens", params.maxTokens, 1, 10_000_000);
@@ -239,9 +284,7 @@ export function buildReviewArgs(
   pushInt(args, "--max-git-procs", params.maxGitProcs, 1, 256);
   if (params.noFilter === true) args.push("--no-filter");
 
-  args.push("--format", "json", "--audience", audience);
-  const out = outputFile ?? params.output;
-  if (out !== undefined) args.push("--output", assertSafePath("--output", out));
+  pushJsonOutput(args, outputFile, params.output, audience);
   return args;
 }
 
@@ -254,19 +297,7 @@ export function buildScanArgs(
   const args: string[] = ["scan"];
   if (params.path !== undefined) args.push("--path", assertPathList("--path", params.path));
   if (params.preview === true) args.push("--preview");
-  pushString(args, "--background", params.background, "--background");
-  pushString(args, "--background-file", params.backgroundFile, "--background-file");
-  pushString(args, "--repo", params.repo, "--repo");
-  pushInt(args, "--concurrency", params.concurrency, 1, 64);
-  pushInt(args, "--timeout", params.timeout, 1, 1440);
-  if (params.model !== undefined) args.push("--model", assertSafePath("--model", params.model));
-  if (params.provider !== undefined) {
-    args.push("--provider", assertSafePath("--provider", params.provider));
-  }
-  if (params.exclude !== undefined) {
-    args.push("--exclude", assertSafePath("--exclude", params.exclude));
-  }
-  if (params.resume !== undefined) args.push("--resume", assertRef("--resume", params.resume));
+  pushRunScope(args, params, { effort: false });
   pushString(args, "--rule", params.rule, "--rule");
   pushInt(args, "--max-tokens", params.maxTokens, 1, 10_000_000);
   pushInt(args, "--max-tokens-budget", params.maxTokensBudget, 1, 1_000_000_000);
@@ -277,9 +308,7 @@ export function buildScanArgs(
   if (params.noDedup === true) args.push("--no-dedup");
   if (params.noSummary === true) args.push("--no-summary");
 
-  args.push("--format", "json", "--audience", audience);
-  const out = outputFile ?? params.output;
-  if (out !== undefined) args.push("--output", assertSafePath("--output", out));
+  pushJsonOutput(args, outputFile, params.output, audience);
   return args;
 }
 
@@ -313,7 +342,10 @@ const delegateScope = (args: string[], params: DelegateParams): void => {
   pushInt(args, "--max-git-procs", params.maxGitProcs, 1, 256);
 };
 
-/** Deterministic, no-LLM file discovery for delegation mode. */
+/**
+ * Deterministic, no-LLM file discovery for delegation mode. `delegate` has no
+ * `--output`/`--audience` flags in ocr 1.14; the payload arrives on stdout.
+ */
 export function buildDelegatePreviewArgs(params: DelegateParams): string[] {
   const args: string[] = ["delegate", "preview"];
   delegateScope(args, params);
@@ -321,7 +353,7 @@ export function buildDelegatePreviewArgs(params: DelegateParams): string[] {
   return args;
 }
 
-/** Deterministic, no-LLM rule resolution for delegation mode. */
+/** Deterministic, no-LLM rule resolution for delegation mode (stdout JSON). */
 export function buildDelegateRuleArgs(paths: readonly string[], params: DelegateParams): string[] {
   if (paths.length === 0) throw new OcrError("input", "delegate rule needs at least one path.");
   const args: string[] = ["delegate", "rule"];
@@ -346,7 +378,11 @@ export function buildConfigSetArgs(key: string, value: string): string[] {
   if (value.length === 0) throw new OcrError("input", "Config value must not be empty.");
   // oxlint-disable-next-line no-control-regex
   if (/[\u0000-\u001f]/.test(value) || value.startsWith("-")) {
-    throw new OcrError("input", `Invalid config value "${value}".`);
+    // Never echo the value: `config set` values are usually API keys.
+    throw new OcrError(
+      "input",
+      'Invalid config value: it must not start with "-" or contain control characters.',
+    );
   }
   return ["config", "set", key, value];
 }
@@ -360,6 +396,27 @@ export function buildLlmTestArgs(): string[] {
   return ["llm", "test"];
 }
 
+/** Read-only auth state. Safe for commands: `auth status` never prompts. */
+export function buildAuthStatusArgs(): string[] {
+  return ["auth", "status"];
+}
+
+/**
+ * `auth login` may need a TTY/browser. This builder exists so commands can print
+ * the exact terminal command; the extension never runs it.
+ */
+export function buildAuthLoginArgs(): string[] {
+  return ["auth", "login"];
+}
+
+export function buildLlmProvidersArgs(): string[] {
+  return ["llm", "providers"];
+}
+
+export function buildLlmModelsArgs(): string[] {
+  return ["llm", "models"];
+}
+
 export function buildViewerArgs(opts: { addr?: string; open?: string } = {}): string[] {
   const args = ["viewer"];
   if (opts.addr !== undefined) args.push("--addr", assertSafePath("--addr", opts.addr));
@@ -367,8 +424,11 @@ export function buildViewerArgs(opts: { addr?: string; open?: string } = {}): st
   return args;
 }
 
-export function buildSessionListArgs(): string[] {
-  return ["session", "list"];
+export function buildSessionListArgs(opts: { json?: boolean; repo?: string } = {}): string[] {
+  const args = ["session", "list"];
+  if (opts.json === true) args.push("--json");
+  pushString(args, "--repo", opts.repo, "--repo");
+  return args;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -381,6 +441,8 @@ export interface RunOptions {
   timeoutMs?: number;
   /** When set, stderr is streamed line-by-line instead of buffered. */
   onStderrLine?: (line: string) => void;
+  /** Output audience; never inferred from whether progress is streaming. */
+  audience?: OcrAudience;
 }
 
 function isMissingBinary(error: unknown, bin: string): boolean {
@@ -405,14 +467,17 @@ export async function runOcr(
       maxBuffer: MAX_OUTPUT_BYTES,
     };
     const stream = opts.onStderrLine;
+    const streamFn = stream === undefined ? undefined : host.stream;
     const result =
-      stream !== undefined && host.stream !== undefined
-        ? await host.stream(bin, argv, { ...common, onStderrLine: stream })
-        : await host.exec(bin, argv, common);
+      streamFn === undefined
+        ? await host.exec(bin, argv, common)
+        : await streamFn(bin, argv, { ...common, onStderrLine: stream });
     const durationMs = Date.now() - started;
     const stdout = result.stdout ?? "";
     const stderr = result.stderr ?? "";
-    const code = typeof result.code === "number" ? result.code : result.killed ? 143 : 1;
+    // `spawnCollect` always kills with SIGKILL (137); `pi.exec` uses SIGTERM (143).
+    const killedCode = streamFn === undefined ? 143 : 137;
+    const code = typeof result.code === "number" ? result.code : result.killed ? killedCode : 1;
     const sessionId = extractSessionId(stdout, stderr);
     return {
       ok: code === 0,
@@ -442,6 +507,7 @@ export async function runOcr(
         args: argv,
         truncated: false,
         killed: true,
+        cancelled: true,
         durationMs: Date.now() - started,
       };
     }
@@ -468,31 +534,44 @@ export type OcrAudience = "human" | "agent";
 export async function runOcrJson(
   host: ExecHost,
   buildArgs: (outputFile: string, audience: OcrAudience) => string[],
-  opts: RunOptions & { output?: string; keepOutput?: boolean },
+  opts: RunOptions & { output?: string },
 ): Promise<JsonRun> {
   let dir: string | undefined;
   let outputFile: string;
+  // A file left over from an earlier run must never be read as this run's result.
+  // Remember its timestamp instead of deleting it: a failed run must not destroy it.
+  let beforeMtime: number | undefined;
   if (opts.output !== undefined) {
     outputFile = opts.output;
-    // A file left over from an earlier run must never be read as this run's result.
-    await rm(outputFile, { force: true });
+    beforeMtime = await stat(outputFile).then(
+      (info) => info.mtimeMs,
+      () => undefined,
+    );
   } else {
     dir = await mkdtemp(join(tmpdir(), "pi-ocr-"));
     outputFile = join(dir, "result.json");
   }
 
   try {
-    const args = buildArgs(outputFile, opts.onStderrLine === undefined ? "agent" : "human");
+    // `audience human` is what makes ocr emit `[ocr] …` progress on stderr;
+    // `agent` suppresses it. An explicit audience still wins.
+    const audience = opts.audience ?? (opts.onStderrLine === undefined ? "agent" : "human");
+    const args = buildArgs(outputFile, audience);
     const result = await runOcr(host, args, opts);
     let text = "";
+    let fileInfo: Stats | undefined;
     try {
-      const info = await stat(outputFile);
-      if (info.size > MAX_OUTPUT_BYTES) {
-        throw new OcrError("parse", `ocr JSON output exceeds ${String(MAX_OUTPUT_BYTES)} bytes.`);
-      }
-      if (info.size > 0) text = await readFile(outputFile, "utf8");
+      fileInfo = await stat(outputFile);
     } catch {
       /* no file: fall back to stdout below */
+    }
+    if (fileInfo !== undefined && fileInfo.size > MAX_OUTPUT_BYTES) {
+      throw new OcrError("parse", `ocr JSON output exceeds ${String(MAX_OUTPUT_BYTES)} bytes.`);
+    }
+    // An untouched file is a leftover from an earlier run, not this run's result.
+    const fresh = beforeMtime === undefined || fileInfo?.mtimeMs !== beforeMtime;
+    if (fileInfo !== undefined && fresh) {
+      text = await readFile(outputFile, "utf8").catch(() => "");
     }
     if (text.trim().length === 0) text = result.stdout;
 
@@ -503,11 +582,11 @@ export async function runOcrJson(
     return {
       result,
       json,
-      ...(opts.output !== undefined || opts.keepOutput === true ? { outputFile } : {}),
-      outputKept: opts.output !== undefined || opts.keepOutput === true,
+      ...(opts.output !== undefined ? { outputFile } : {}),
+      outputKept: opts.output !== undefined,
     };
   } finally {
-    if (dir !== undefined && opts.keepOutput !== true) {
+    if (dir !== undefined) {
       await rm(dir, { recursive: true, force: true });
     }
   }
@@ -517,18 +596,55 @@ export async function runOcrJson(
 /* Parsing                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/** Parse JSON, tolerating leading log lines around the payload. */
+/**
+ * Index of the bracket closing the one at `start`, or -1 when it never closes.
+ * Brackets inside JSON strings are ignored, so a payload containing `}` in a
+ * message cannot end the scan early.
+ */
+function matchingBracket(text: string, start: number): number {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i] as string;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === "{" || char === "[") stack.push(char);
+    else if (char === "}" || char === "]") {
+      const open = stack.pop();
+      if ((open === "{") !== (char === "}")) return -1;
+      if (stack.length === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Parse JSON, tolerating log lines before and after the payload. */
+/** Cap on the bracket positions `parseJsonLoose` will try; see the loop below. */
+const MAX_JSON_CANDIDATES = 64;
+
 export function parseJsonLoose(text: string): JsonValue {
   const trimmed = text.trim();
   if (trimmed.length === 0) throw new OcrError("parse", "ocr produced empty output.");
   try {
     return JSON.parse(trimmed) as JsonValue;
   } catch {
-    /* try the outermost object/array below */
+    /* scan for the payload below */
   }
-  const end = Math.max(trimmed.lastIndexOf("}"), trimmed.lastIndexOf("]"));
-  for (let start = 0; start < end; start += 1) {
+  let tried = 0;
+  for (let start = 0; start < trimmed.length; start += 1) {
     if (trimmed[start] !== "{" && trimmed[start] !== "[") continue;
+    // Each candidate scans forward through the whole payload, so a truncated document
+    // with many openers is quadratic: the real payload is always near the first opener.
+    if (tried >= MAX_JSON_CANDIDATES) break;
+    tried += 1;
+    const end = matchingBracket(trimmed, start);
+    if (end < 0) continue;
     try {
       return JSON.parse(trimmed.slice(start, end + 1)) as JsonValue;
     } catch {
@@ -805,8 +921,15 @@ export function versionAtLeast(version: Version, min: Version): boolean {
 export interface Probe {
   available: boolean;
   version?: string;
+  /** False when the reported version is outside [MIN_OCR, MAX_OCR). */
+  supported?: boolean;
   message?: string;
 }
+
+/** The flags and JSON shapes here are validated against this range. */
+export const MIN_OCR: Version = { major: 1, minor: 14, patch: 0 };
+/** Exclusive: a 2.x JSON contract is not assumed compatible. */
+export const MAX_OCR: Version = { major: 2, minor: 0, patch: 0 };
 
 /** Check `ocr` (and its version) without any LLM call. */
 export async function probeOcr(host: ExecHost, cwd: string): Promise<Probe> {
@@ -824,7 +947,26 @@ export async function probeOcr(host: ExecHost, cwd: string): Promise<Probe> {
         message: text || `\`${bin} --version\` exited ${String(result.code)}`,
       };
     }
-    return { available: true, version: text.split("\n")[0] ?? text };
+    const label = text.split("\n")[0] ?? text;
+    const version = parseVersion(text);
+    if (version === undefined) {
+      return {
+        available: true,
+        version: label,
+        supported: false,
+        message: `Could not parse the ocr version from "${label}". Supported: >=1.14 <2.`,
+      };
+    }
+    const supported = versionAtLeast(version, MIN_OCR) && !versionAtLeast(version, MAX_OCR);
+    if (!supported) {
+      return {
+        available: true,
+        version: label,
+        supported: false,
+        message: `ocr ${String(version.major)}.${String(version.minor)}.${String(version.patch)} is outside the supported range >=1.14 <2.`,
+      };
+    }
+    return { available: true, version: label, supported: true };
   } catch (error) {
     return {
       available: false,
