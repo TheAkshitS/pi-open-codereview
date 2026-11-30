@@ -50,13 +50,13 @@ pi install git:github.com/TheAkshitS/pi-open-codereview
 pi install ./pi-open-codereview
 
 # only after the first npm publish — not on the registry yet
-pi install npm:pi-open-codereview
+pi install npm:@theakshits/pi-open-codereview
 
 # quick, no-install trial
 pi -e ./pi-open-codereview/src/index.ts
 ```
 
-The package is not on the npm registry yet: `npm view pi-open-codereview version`
+The package is not on the npm registry yet: `npm view @theakshits/pi-open-codereview version`
 returns 404. Use the git or local install above; the npm line starts working once
 the first release is published by hand (see
 [docs/development.md](docs/development.md#releasing)).

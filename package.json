@@ -1,5 +1,5 @@
 {
-  "name": "pi-open-codereview",
+  "name": "@theakshits/pi-open-codereview",
   "version": "0.1.0",
   "private": false,
   "description": "Open Code Review (ocr) for pi: review, scan, delegate, fix, loop, config, rules, viewer and PR workflows",
