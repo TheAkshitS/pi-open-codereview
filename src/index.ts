@@ -1025,7 +1025,7 @@ export default function openCodeReviewExtension(pi: ExtensionAPI): void {
             usage.sessions,
             "```",
             "",
-            "Natural language works too: `/ocr review src/auth focusing on auth bypass and race conditions`.",
+            "Natural language works too: `/ocr review focusing on auth bypass and race conditions`.",
           ].join("\n"),
         );
         return;

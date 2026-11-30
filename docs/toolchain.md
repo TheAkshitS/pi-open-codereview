@@ -1,6 +1,6 @@
 # Toolchain
 
-Dependencies, lockfile and workspace all belong to **pnpm** (`pnpm-lock.yaml`, `pnpm-workspace.yaml`). Format, lint, types, tests and task running go through the Vite+ CLI `vp`. Node is pinned to `.node-version` (`26.13.1`) for development, while `engines.node` requires `>=22.19.0` — pi's minimum, so the extension installs on the oldest Node pi itself supports. CI gates the floor (`22.19.0`) and `26`; Vite+ itself supports `^22.18`, `^24.11` and `>=26`, so odd-numbered Node lines are not a supported toolchain even though `engines` does not exclude them.
+Dependencies, lockfile and workspace all belong to **pnpm** (`pnpm-lock.yaml`, `pnpm-workspace.yaml`). Format, lint, types, tests and task running go through the Vite+ CLI `vp`. Node is pinned to `.node-version` and `.nvmrc` (`26.13.1`) for development, while `engines.node` requires `>=22.19.0` — pi's minimum, so the extension installs on the oldest Node pi itself supports. CI gates the floor (`22.19.0`) and `26`; Vite+ itself supports `^22.18`, `^24.11` and `>=26`, so odd-numbered Node lines are not a supported toolchain even though `engines` does not exclude them.
 
 ## `vp check` is not `vp run check`
 
@@ -17,13 +17,14 @@ A green `vp check` says nothing about types. Use `vp run check`.
 
 ## Commands
 
-| Command                       | Purpose                          |
-| ----------------------------- | -------------------------------- |
-| `pnpm install`                | install dependencies             |
-| `vp check` / `vp check --fix` | format + lint / auto-fix         |
-| `vp run typecheck`            | `tsc --noEmit`                   |
-| `vp test`                     | Vitest over `tests/**/*.test.ts` |
-| `vp run check`                | full gate — the one that matters |
+| Command                       | Purpose                                        |
+| ----------------------------- | ---------------------------------------------- |
+| `pnpm install`                | install dependencies                           |
+| `vp check` / `vp check --fix` | format + lint / auto-fix                       |
+| `vp run typecheck`            | `tsc --noEmit`                                 |
+| `vp test`                     | Vitest over `tests/**/*.test.ts`               |
+| `pnpm run test:pack`          | pack tarball, verify shipped files, load in pi |
+| `vp run check`                | full gate — the one that matters               |
 
 The gate's exact step order lives in `package.json`; do not restate it in docs, it drifts.
 

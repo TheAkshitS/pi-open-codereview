@@ -18,7 +18,7 @@ review bot.
   change. `ocr_delegate` is the opposite trade-off: ocr's deterministic pipeline
   (file discovery, diff/range resolution, rule resolution) with the active pi
   model doing the reviewing, no second API key. Only the first is independent.
-- **No shell strings.** Every `ocr`/`git`/`gh` call receives a structured
+- **No shell strings.** Every `ocr`/`git`/`gh`/`glab`/`npm` call receives a structured
   argument array; refs, paths and enum flags are validated before use.
 - **No truncated results.** Reviews are captured through `--output <file>` and
   parsed as JSON; the chat gets a concise, severity-ranked summary.
@@ -36,7 +36,9 @@ review bot.
 | git           | >= 2.41      | checked on every workflow that reads history   |
 | `gh` / `glab` | optional     | only for `/ocr-pr`                             |
 
-`OCR_BIN` overrides the binary name/path (default `ocr`). `ocr` itself is documented at <https://open-codereview.ai/>.
+`OCR_BIN` overrides the binary name/path (default `ocr`). `OCR_DEBUG=1` writes
+one structured JSON diagnostic line per external call to stderr. `ocr` itself is
+documented at <https://open-codereview.ai/>.
 
 ## Install
 
@@ -150,18 +152,24 @@ commands — is coming; until then the quickstart above is the tour.
 ### `/ocr` routing
 
 ```text
-/ocr review src/auth focusing on auth bypass and race conditions
+/ocr review focusing on auth bypass and race conditions
 /ocr scan the whole repo for hardcoded secrets
 /ocr fix the high severity findings on this branch
 /ocr loop until clean
 /ocr config show
 /ocr rules check src/auth/session.ts
 /ocr pr 1234
+/ocr setup
+/ocr auth status
+/ocr sessions
 ```
 
-An explicit subcommand is used verbatim; otherwise the request is routed by
-keywords and free text becomes `--background` context. `/ocr <anything else>`
-is treated as a review.
+An explicit subcommand (`review`, `scan`, `fix`, `loop`, `config`, `rules`,
+`viewer`, `pr`, `delegate`, `setup`, `auth`, `sessions`) is used verbatim;
+otherwise the request is routed by keywords and free text becomes `--background`
+context. `/ocr <anything else>` is treated as a review — except when the first
+positional looks like a file path without `--from`/`--to`/`--commit` (e.g.
+`/ocr src/auth.ts`), which hints `/ocr-scan --path <path>` instead.
 
 ```mermaid
 flowchart TD
@@ -312,8 +320,9 @@ each start.
 1. Detects `gh` then `glab`.
 2. Resolves the PR/MR title, body, base and head refs.
 3. Fetches the head into `refs/ocr/<tool>-<number>`.
-4. Runs ocr with `--from origin/<base> --to refs/ocr/…` and the PR title/body as
-   `--background`.
+4. Runs ocr with `--from <remote>/<base> --to refs/ocr/…` (matching the PR's
+   remote slug, e.g. `upstream` on a fork, falling back to `origin` or bare
+   `<base>`) and the PR title/body as `--background`.
 5. Formats findings as line-anchored comments.
 6. With `--post`, shows a confirmation dialog; only then posts.
 
@@ -389,25 +398,27 @@ Review and fix/loop scope:
 | `--concurrency`                                      | Parallel subtasks, 1–64.                                  |
 | `--max-git-procs`                                    | Concurrent git subprocesses, 1–256.                       |
 | `--timeout`                                          | ocr run budget in minutes.                                |
-| `--effort low\|medium\|high`                         | Review depth (review/loop only).                          |
+| `--effort low\|medium\|high`                         | Review depth (review, loop, fix in review mode, PR).      |
 | `--model`, `--provider`                              | Per-run override.                                         |
 | `--exclude`                                          | Comma-separated gitignore-style excludes.                 |
 | `--resume <id>`                                      | Resume an interrupted session.                            |
 | `--rule <file>`                                      | Rule file (highest precedence).                           |
-| `--output <file>`                                    | Keep the full JSON result.                                |
+| `-o`, `--output <file>`                              | Keep the full JSON result.                                |
 | `--confidence high\|all`                             | Finding filter; default `high`.                           |
 | `--all`                                              | Same as `--confidence all`.                               |
-| `--interactive`                                      | Open the findings navigator.                              |
+| `--interactive`, `--no-interactive`                  | Open (or suppress) the findings navigator.                |
 | `--analysis`                                         | Behaviour/impact/maintainer analysis (review).            |
-| `--preview`                                          | File list only; no LLM call.                              |
+| `-p`, `--preview`                                    | File list only; no LLM call.                              |
 | `--max-tokens`, `--max-tokens-budget`, `--max-tools` | Budgets.                                                  |
 | `--no-filter`                                        | Disable ocr's file filtering (review).                    |
 | `--progress off\|phases\|detail`                     | Live progress; `detail` adds tools. Default `phases`.     |
+| `-h`, `--help`                                       | Print command usage.                                      |
 
 Scan adds `--path`, `--batch none|by-language|by-directory`, `--no-plan`, `--no-dedup`, `--no-summary`. Fix adds
 `--path`, `--scan`, `--dry-run`, `--include-low-confidence`. Loop adds
-`--max-rounds` (1–5, default 3), `--no-stop-on-clean`, `--mode review|scan`.
-Review and scan also accept `--sarif <file>` and `--save-md <file>`.
+`--max-rounds` (1–5, default 3), `--no-stop-on-clean`, `--mode review|scan`,
+`--path`, `--scan`, `--include-low-confidence`. Review and scan also accept
+`--sarif <file>` and `--save-md <file>`.
 
 ## Behaviour guarantees
 
@@ -439,26 +450,20 @@ pnpm install            # install dependencies
 vp run typecheck        # tsc --noEmit
 vp check                # oxfmt + oxlint
 vp check --fix          # auto-fix formatting and lint
-vp test                 # Vitest; unit + real deterministic ocr integration
+vp test                 # Vitest; offline by default (fake ocr)
+pnpm run test:pack      # pack tarball, verify shipped files, load in pi
 vp run check            # typecheck, format, lint and test — the gate
 ```
 
-Tests:
+Tests run offline by default using the committed process-boundary fakes
+(`tests/fake-ocr.js`, `tests/fake-gh.js`), needing no installed `ocr` or
+network. Run live binary suites with `OCR_LIVE=1 vp test tests/integration.test.ts tests/tool.test.ts`;
+LLM-dependent live checks skip themselves when `ocr llm test` fails (for example
+an expired local key).
 
-- `tests/args.test.ts` — argument construction, injection rejection, git gating
-- `tests/parse.test.ts` — real ocr JSON shape, session ids, previews, filtering
-- `tests/rules.test.ts` — rule merging, scaffolding, config redaction
-- `tests/fix.test.ts` — block location (CRLF/ambiguity), apply/skip/dry-run
-- `tests/loop.test.ts` — fingerprints, resolved/introduced, termination
-- `tests/spawn.test.ts` — stream caps, CRLF stderr lines, exit drain
-- `tests/progress.test.ts` — ANSI stripping, `[ocr]` status parsing, coalescing
-- `tests/errors.test.ts` — missing binary, non-zero exits, output-file handling
-- `tests/load.test.ts` — fake-pi registration and schema surface
-- `tests/tool.test.ts` — tools executed end-to-end with a fake host + real ocr
-- `tests/integration.test.ts` — real `ocr review --preview`, delegate, rules
-
-LLM-dependent checks skip themselves when `ocr llm test` fails (for example an
-expired local key); deterministic tests always run.
+See [docs/toolchain.md](docs/toolchain.md), [docs/development.md](docs/development.md),
+[docs/testing.md](docs/testing.md) (full test suite index), and
+[docs/invariants.md](docs/invariants.md).
 
 ## Limitations
 
@@ -468,8 +473,8 @@ expired local key); deterministic tests always run.
   positions via the GitLab API are not implemented.
 - `ocr viewer` is detached; in a sandbox without localhost access the URL is
   still returned and the log path is shown.
-- Session id recovery relies on ocr's printed `--resume` hint, its JSON
-  `session_id`, or any UUID in the output.
+- Session id recovery relies on ocr's printed `--resume <uuid>` hint, its JSON
+  `session_id` / `sessionId` field, or a `session: <uuid>` line in the output.
 - The interactive navigator uses pi's built-in dialogs and widget APIs, not a
   custom pi-tui component; "jump to line" pre-fills the editor with `path:line`
   because pi has no direct file/line navigation API.

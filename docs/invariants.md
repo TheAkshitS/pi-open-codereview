@@ -4,7 +4,7 @@ Load-bearing behaviour guarantees. Breaking one is a bug, not a style regression
 
 ## No shell strings
 
-Every `ocr`, `git` and `gh` invocation receives a structured argument array. No shell is ever involved, and user-supplied strings are validated before they can reach `ocr`. Enforced in `src/cli.ts` and `src/args.ts`; covered by `tests/args.test.ts`.
+Every `ocr`, `git`, `gh`, `glab` and `npm` invocation receives a structured argument array. No shell is ever involved, and user-supplied strings are validated before they can reach `ocr`. Enforced in `src/cli.ts` and `src/args.ts`; covered by `tests/args.test.ts`.
 
 Do not "simplify" a call site into a template string, a concatenated command, or `exec`.
 
@@ -27,7 +27,7 @@ Non-zero exits, timeouts, caller aborts and signals become readable errors. A ca
 ## Missing prerequisites
 
 - A missing `ocr` produces an install hint; commands ask before installing anything.
-- `ocr` outside the supported `>=1.14 <2` range is refused, naming the detected version. Commands and tools use the same check.
+- `ocr` outside the supported `>=1.14 <2` range is refused, naming the detected version. Commands and tools use the same check (except read-only diagnostics `/ocr-setup` and `/ocr-auth`, and `ocr_config`, so config inspection still works when `ocr` is absent).
 - git < 2.41 is refused, naming the detected version. Tools check git too, not only commands.
 
 ## Fixes are conservative

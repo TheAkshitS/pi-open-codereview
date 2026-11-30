@@ -8,7 +8,7 @@ Initial release.
   `ocr_viewer`, `ocr_config`, `ocr_rules`, `ocr_pr`.
 - Commands: `/ocr` router plus `/ocr-review`, `/ocr-review-delegate`,
   `/ocr-scan`, `/ocr-fix`, `/ocr-loop`, `/ocr-config`, `/ocr-rules`,
-  `/ocr-viewer`, `/ocr-pr`.
+  `/ocr-viewer`, `/ocr-pr`, `/ocr-setup`, `/ocr-auth`, `/ocr-sessions`.
 - Safe structured argument construction, JSON capture via `--output`, session
   id extraction for `--resume`, missing-binary and git-version guardrails.
 - Live progress from ocr's stderr (`--progress off|phases|detail`) through a
@@ -21,4 +21,6 @@ Initial release.
   (`/ocr-viewer --stop`) ends it, and quitting pi stops the viewers the session
   started.
 - GitHub PR / GitLab MR review with explicitly confirmed posting.
+- SARIF 2.1.0 (`--sarif`) and standalone Markdown (`--save-md`) exporters, plus
+  an interactive findings navigator (`--interactive`).
 - Bundled `open-codereview` skill.
