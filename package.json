@@ -7,6 +7,7 @@
     "code-review",
     "ocr",
     "open-code-review",
+    "open-codereview",
     "pi-extension",
     "pi-package"
   ],
@@ -39,6 +40,7 @@
     "lint": "vp check",
     "fmt": "vp check --fix",
     "test": "vp test",
+    "test:pack": "node scripts/test-pack.mjs",
     "check": "vp run typecheck && vp check && vp test"
   },
   "devDependencies": {
@@ -61,7 +63,7 @@
     }
   },
   "engines": {
-    "node": ">=26.13.1"
+    "node": ">=22.19.0"
   },
   "packageManager": "pnpm@12.23.0",
   "pi": {
