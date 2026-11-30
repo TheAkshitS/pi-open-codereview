@@ -1,6 +1,6 @@
 # Toolchain
 
-Dependencies, lockfile and workspace all belong to **pnpm** (`pnpm-lock.yaml`, `pnpm-workspace.yaml`). Format, lint, types, tests and task running go through the Vite+ CLI `vp`. Node is pinned to `.node-version` (`26.13.1`, latest LTS) and `engines.node` requires `>=26.13.1`.
+Dependencies, lockfile and workspace all belong to **pnpm** (`pnpm-lock.yaml`, `pnpm-workspace.yaml`). Format, lint, types, tests and task running go through the Vite+ CLI `vp`. Node is pinned to `.node-version` (`26.13.1`) for development, while `engines.node` requires `>=22.19.0` — pi's minimum, so the extension installs on the oldest Node pi itself supports. CI gates the floor (`22.19.0`) and `26`; Vite+ itself supports `^22.18`, `^24.11` and `>=26`, so odd-numbered Node lines are not a supported toolchain even though `engines` does not exclude them.
 
 ## `vp check` is not `vp run check`
 

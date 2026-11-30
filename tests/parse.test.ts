@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { previewText } from "../src/actions.ts";
 import {
   extractSessionId,
   filterFindings,
@@ -9,44 +10,10 @@ import {
   sortFindings,
 } from "../src/cli.ts";
 import { OcrError } from "../src/types.ts";
+import { readFixture } from "./helpers.ts";
 
 /** Real payload shape from ocr v1.14.4 (internal/model/review.go + output.go). */
-const reviewPayload = {
-  schema_version: "1",
-  review_status: "complete",
-  status: "success",
-  session_id: "8a2e2b5d-f1e0-479e-8ea6-b7f531107281",
-  summary: {
-    files_reviewed: 2,
-    comments: 2,
-    total_tokens: 1234,
-    input_tokens: 1000,
-    output_tokens: 234,
-    elapsed: "12s",
-  },
-  comments: [
-    {
-      path: "src/auth.js",
-      content: "Login always returns true; authentication is bypassed.",
-      severity: "critical",
-      category: "security",
-      start_line: 2,
-      end_line: 3,
-      existing_code: "function login(u,p){ return true }",
-      suggestion_code: "function login(u,p){ return u === p }",
-      thinking: "The diff removes the comparison.",
-    },
-    {
-      path: "math.js",
-      content: "Subtraction replaced addition; likely a typo.",
-      severity: "low",
-      category: "bug",
-      start_line: 2,
-      end_line: 2,
-    },
-  ],
-  warnings: [{ type: "agent", file: "math.js", message: "partial parse" }],
-};
+const reviewPayload = await readFixture("review-1.14.json");
 
 describe("parseReview", () => {
   it("normalises the verified v1.14 JSON schema", () => {
@@ -114,6 +81,16 @@ describe("parseJsonLoose", () => {
     expect(parseJsonLoose("progress\n[1,2]\n")).toEqual([1, 2]);
   });
 
+  it("ignores log lines after the payload that contain brackets", () => {
+    const text = '{"status":"success","comments":[]}\n[ocr] done (0)\n';
+    expect(parseJsonLoose(text)).toEqual({ status: "success", comments: [] });
+  });
+
+  it("keeps brackets that appear inside JSON strings", () => {
+    const text = 'progress\n{"note":"use ] and } carefully"}\n[ocr] done\n';
+    expect(parseJsonLoose(text)).toEqual({ note: "use ] and } carefully" });
+  });
+
   it("throws a truncated snippet on garbage", () => {
     try {
       parseJsonLoose("not json at all");
@@ -177,6 +154,66 @@ describe("preview parsing", () => {
     expect(preview.mode).toBe("workspace");
     expect(preview.repository).toBe("/repo");
     expect(preview.files.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it("formats previewText with only reviewable files and uses fallbackMode when mode is absent", () => {
+    const preview = parsePreview({
+      files: [
+        { path: "README.md", status: "scan", insertions: 10, deletions: 0, will_review: false },
+        { path: "src/app.ts", status: "scan", insertions: 42, deletions: 0, will_review: true },
+        {
+          path: "pnpm-lock.yaml",
+          status: "scan",
+          insertions: 99,
+          deletions: 0,
+          will_review: false,
+        },
+      ],
+      total_insertions: 151,
+      total_deletions: 0,
+      total_files: 3,
+      reviewable_count: 1,
+      excluded_count: 2,
+    });
+    const text = previewText(preview, "scan");
+    expect(text).toContain("## OCR preview — 1 reviewable file(s)");
+    expect(text).toContain("Mode: scan");
+    expect(text).toContain("Files: 3 · excluded: 2");
+    expect(text).toContain("`src/app.ts`");
+    expect(text).not.toContain("README.md");
+    expect(text).not.toContain("pnpm-lock.yaml");
+  });
+
+  it("counts overflow in previewText against reviewable files only", () => {
+    const files = [
+      ...Array.from({ length: 50 }, (_, i) => ({
+        path: `excluded-${String(i)}.md`,
+        status: "scan",
+        insertions: 1,
+        deletions: 0,
+        will_review: false,
+      })),
+      ...Array.from({ length: 42 }, (_, i) => ({
+        path: `src/file-${String(i)}.ts`,
+        status: "scan",
+        insertions: 1,
+        deletions: 0,
+        will_review: true,
+      })),
+    ];
+    const preview = parsePreview({
+      files,
+      total_insertions: 92,
+      total_deletions: 0,
+      total_files: 92,
+      reviewable_count: 42,
+      excluded_count: 50,
+    });
+    const text = previewText(preview, "commit HEAD~1");
+    expect(text).toContain("Mode: commit HEAD~1");
+    expect(text).toContain("`src/file-0.ts`");
+    expect(text).not.toContain("excluded-0.md");
+    expect(text).toContain("…and 2 more");
   });
 });
 

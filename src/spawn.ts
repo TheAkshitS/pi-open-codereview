@@ -75,10 +75,12 @@ export function spawnCollect(
             size += bytes;
             return;
           }
+          // A cut inside a multi-byte character leaves U+FFFD; drop it instead of corrupting the tail.
           parts.push(
             Buffer.from(chunk)
               .subarray(0, Math.max(0, limit - size))
-              .toString("utf8"),
+              .toString("utf8")
+              .replace(/\uFFFD$/u, ""),
           );
           cut = true;
           killed = true;

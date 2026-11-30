@@ -195,6 +195,8 @@ export const REVIEW_FLAGS: FlagTable = {
   "--max-tokens-budget": { key: "maxTokensBudget", type: "number" },
   "--max-tools": { key: "maxTools", type: "number" },
   "--no-filter": { key: "noFilter", type: "boolean" },
+  "--sarif": { key: "sarif", type: "string" },
+  "--save-md": { key: "saveMd", type: "string" },
 };
 
 export const SCAN_FLAGS: FlagTable = {
@@ -208,6 +210,8 @@ export const SCAN_FLAGS: FlagTable = {
   "--no-plan": { key: "noPlan", type: "boolean" },
   "--no-dedup": { key: "noDedup", type: "boolean" },
   "--no-summary": { key: "noSummary", type: "boolean" },
+  "--sarif": { key: "sarif", type: "string" },
+  "--save-md": { key: "saveMd", type: "string" },
   "-p": { key: "preview", type: "boolean" },
   "--preview": { key: "preview", type: "boolean" },
 };
@@ -217,10 +221,14 @@ export const FIX_FLAGS: FlagTable = {
   "--dry-run": { key: "dryRun", type: "boolean" },
   "--path": { key: "path", type: "string" },
   "--scan": { key: "scan", type: "boolean" },
+  "--include-low-confidence": { key: "includeLowConfidence", type: "boolean" },
 };
 
+/** `--dry-run` is single-shot by design, so the loop does not inherit it. */
+const { ["--dry-run"]: _loopDryRun, ...LOOP_INHERITED_FLAGS } = FIX_FLAGS;
+
 export const LOOP_FLAGS: FlagTable = {
-  ...FIX_FLAGS,
+  ...LOOP_INHERITED_FLAGS,
   "--max-rounds": { key: "maxRounds", type: "number" },
   "--no-stop-on-clean": { key: "noStopOnClean", type: "boolean" },
   "--mode": { key: "mode", type: "string", values: ["review", "scan"] },

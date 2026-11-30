@@ -1,0 +1,30 @@
+{
+  "files": [
+    {
+      "path": "auth.js",
+      "status": "modified",
+      "insertions": 1,
+      "deletions": 1,
+      "will_review": true
+    },
+    {
+      "path": "math.js",
+      "status": "modified",
+      "insertions": 1,
+      "deletions": 1,
+      "will_review": true
+    },
+    {
+      "path": "new.js",
+      "status": "added",
+      "insertions": 1,
+      "deletions": 0,
+      "will_review": true
+    }
+  ],
+  "total_insertions": 3,
+  "total_deletions": 2,
+  "total_files": 3,
+  "reviewable_count": 3,
+  "excluded_count": 0
+}

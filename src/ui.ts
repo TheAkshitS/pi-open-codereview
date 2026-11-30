@@ -69,6 +69,10 @@ export interface SummaryOptions {
   scope?: string;
   confidence?: ConfidenceFilter;
   maxItems?: number;
+  /** Token budget the run was given, when one was set. */
+  budget?: number;
+  /** Reviewer model/provider, when ocr reported it. */
+  model?: string;
 }
 
 /** Compact markdown summary for the conversation (never raw log noise). */
@@ -92,8 +96,24 @@ export function summarizeReview(outcome: ReviewOutcome, opts: SummaryOptions = {
   meta.push(`status: ${status}`);
   if (summary !== undefined) {
     meta.push(`${String(summary.filesReviewed)} file(s)`);
-    if (summary.totalTokens > 0) meta.push(`${String(summary.totalTokens)} tokens`);
+    // Show what the bearer of the bill can reconcile: input and output separately.
+    const used =
+      summary.totalTokens > 0 ? summary.totalTokens : summary.inputTokens + summary.outputTokens;
+    if (summary.inputTokens > 0 || summary.outputTokens > 0) {
+      meta.push(
+        `tokens: ${String(summary.inputTokens)} in / ${String(summary.outputTokens)} out${
+          used > 0 ? ` (${String(used)})` : ""
+        }`,
+      );
+    } else if (used > 0) {
+      meta.push(`${String(used)} tokens`);
+    }
+    if (opts.budget !== undefined) {
+      meta.push(`budget: ${String(used)}/${String(opts.budget)}`);
+    }
+    if (summary.budgetExceeded === true) meta.push("⚠ budget reached");
   }
+  if (opts.model !== undefined) meta.push(opts.model);
   meta.push(formatDuration(outcome.elapsedMs));
   lines.push(meta.join(" · "), "");
 
@@ -176,10 +196,13 @@ export async function readCodeContext(
 }
 
 export function formatFixReport(report: FixReport, title = "OCR fix"): string {
+  const failedCount = report.failed.length;
   const lines = [
     `### ${title}`,
     "",
-    `Applied ${String(report.applied.length)} · skipped ${String(report.skipped.length)} · ${String(report.files.length)} file(s)${report.dryRun ? " (dry run)" : ""}`,
+    `Applied ${String(report.applied.length)} · skipped ${String(report.skipped.length)}${
+      failedCount > 0 ? ` · failed ${String(failedCount)}` : ""
+    } · ${String(report.files.length)} file(s)${report.dryRun ? " (dry run)" : ""}`,
   ];
   for (const item of report.applied) {
     lines.push(
@@ -190,6 +213,9 @@ export function formatFixReport(report: FixReport, title = "OCR fix"): string {
     lines.push(
       `- ⏭️ \`${item.finding.path}:${String(item.finding.startLine)}\` — ${item.reason ?? "skipped"}`,
     );
+  }
+  for (const failure of report.failed) {
+    lines.push(`- ❌ \`${failure.path}\` — ${failure.reason}`);
   }
   return lines.join("\n");
 }
@@ -204,6 +230,8 @@ const DONE = "Done";
 export interface PresentOptions {
   title?: string;
   cwd: string;
+  /** Root the findings' paths are relative to; defaults to `cwd` (e.g. `--repo`). */
+  workspace?: string;
   onFix?: (findings: Finding[]) => Promise<FixReport>;
 }
 
@@ -223,9 +251,11 @@ export async function presentFindings(
   }
   const fix =
     opts.onFix ??
-    (async (batch: Finding[]) => {
-      return await applyFixes({ cwd: opts.cwd }, batch, { confidence: "all" });
-    });
+    ((batch: Finding[]) =>
+      applyFixes({ cwd: opts.cwd }, batch, {
+        confidence: "all",
+        workspace: opts.workspace,
+      }));
 
   /** Apply a batch and report what actually happened. */
   const runFix = async (batch: Finding[]): Promise<string | undefined> => {
@@ -300,7 +330,11 @@ export async function presentFindings(
         ]);
         if (action === undefined || action === BACK) break;
         if (action === SHOW_CODE) {
-          const context = await readCodeContext(opts.cwd, finding.path, finding.startLine);
+          const context = await readCodeContext(
+            opts.workspace ?? opts.cwd,
+            finding.path,
+            finding.startLine,
+          );
           ui.setWidget(WIDGET_KEY, [...findingDetail(finding), "", "Code context:", ...context]);
           continue;
         }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyFixes, locateBlock } from "../src/modes.ts";
@@ -106,6 +106,27 @@ describe("applyFixes", () => {
     expect(report.skipped.every((s) => s.reason === "path escapes the workspace")).toBe(true);
   });
 
+  it("resolves findings against `workspace`, not the session cwd", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    const repo = await mkdtemp(join(tmpdir(), "ocr-repo-"));
+    await writeFile(join(repo, "a.ts"), "if (a == b) {\n");
+    const report = await applyFixes({ cwd }, [finding({ path: "a.ts" })], { workspace: repo });
+    expect(report.applied).toHaveLength(1);
+    expect(await readFile(join(repo, "a.ts"), "utf8")).toContain("a === b");
+  });
+
+  it("resolves a relative workspace against the session cwd", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    const repo = join(base, "repo");
+    await mkdir(repo);
+    await writeFile(join(repo, "a.ts"), "if (a == b) {\n");
+    const report = await applyFixes({ cwd: base }, [finding({ path: "a.ts" })], {
+      workspace: "repo",
+    });
+    expect(report.applied).toHaveLength(1);
+    expect(await readFile(join(repo, "a.ts"), "utf8")).toContain("a === b");
+  });
+
   it("does not write in dry-run mode", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
     await writeFile(join(cwd, "a.ts"), "if (a == b) {\n");
@@ -115,6 +136,109 @@ describe("applyFixes", () => {
     expect(report.dryRun).toBe(true);
     expect(report.applied).toHaveLength(1);
     expect(await readFile(join(cwd, "a.ts"), "utf8")).toContain("a == b");
+  });
+
+  it("refuses a parent directory that is a symlink out of the workspace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    const outside = await mkdtemp(join(tmpdir(), "ocr-outside-"));
+    await writeFile(join(outside, "passwd"), "if (a == b) {\n");
+    await symlink(outside, join(cwd, "link"));
+    const report = await applyFixes({ cwd }, [finding({ path: "link/passwd" })]);
+    expect(report.applied).toHaveLength(0);
+    expect(report.skipped[0]?.reason).toContain("symbolic link");
+    expect(await readFile(join(outside, "passwd"), "utf8")).toContain("a == b");
+  });
+
+  it("preserves the file mode when rewriting", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    const file = join(cwd, "a.ts");
+    await writeFile(file, "if (a == b) {\n");
+    await chmod(file, 0o755);
+    await applyFixes({ cwd }, [finding({ path: "a.ts" })]);
+    expect((await stat(file)).mode & 0o777).toBe(0o755);
+  });
+
+  it("applies same-file findings bottom-up so line drift cannot skip one", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    await writeFile(join(cwd, "a.ts"), "one\nblock();\nthree\nfour\nfive\nsix\nblock();\nend\n");
+    const replacement = "block();\nnew1();\nnew2();\nnew3();";
+    const report = await applyFixes(
+      { cwd },
+      [
+        finding({
+          path: "a.ts",
+          startLine: 2,
+          existingCode: "block();",
+          suggestionCode: replacement,
+        }),
+        finding({
+          path: "a.ts",
+          startLine: 7,
+          existingCode: "block();",
+          suggestionCode: replacement,
+        }),
+      ],
+      { confidence: "all" },
+    );
+    expect(report.applied).toHaveLength(2);
+    const after = await readFile(join(cwd, "a.ts"), "utf8");
+    expect(after.match(/new3\(\);/gu)).toHaveLength(2);
+  });
+
+  it("serializes concurrent fixes on the same workspace instead of losing an edit", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    await writeFile(join(cwd, "a.ts"), "if (a == b) {\nconst x = 1;\n");
+    const [first, second] = await Promise.all([
+      applyFixes({ cwd }, [finding({ path: "a.ts" })], { confidence: "all" }),
+      applyFixes(
+        { cwd },
+        [
+          finding({
+            path: "a.ts",
+            startLine: 2,
+            existingCode: "const x = 1;",
+            suggestionCode: "const x = 'one';",
+          }),
+        ],
+        { confidence: "all" },
+      ),
+    ]);
+    expect(first.applied).toHaveLength(1);
+    expect(second.applied).toHaveLength(1);
+    const after = await readFile(join(cwd, "a.ts"), "utf8");
+    expect(after).toContain("a === b");
+    expect(after).toContain("const x = 'one';");
+  });
+
+  it("reports a failed write and still applies the other files", async () => {
+    if (process.getuid?.() === 0) return;
+    const cwd = await mkdtemp(join(tmpdir(), "ocr-fix-"));
+    const locked = join(cwd, "locked");
+    await mkdir(locked);
+    await writeFile(join(locked, "a.ts"), "if (a == b) {\n");
+    await writeFile(join(cwd, "b.ts"), "if (c == d) {\n");
+    await chmod(locked, 0o500);
+    try {
+      const report = await applyFixes(
+        { cwd },
+        [
+          finding({ path: "locked/a.ts" }),
+          finding({
+            path: "b.ts",
+            startLine: 1,
+            existingCode: "if (c == d) {",
+            suggestionCode: "if (c === d) {",
+          }),
+        ],
+        { confidence: "all" },
+      );
+      expect(report.files).toEqual(["b.ts"]);
+      expect(report.failed).toHaveLength(1);
+      expect(report.failed[0]?.path).toBe("locked/a.ts");
+      expect(await readFile(join(cwd, "b.ts"), "utf8")).toContain("c === d");
+    } finally {
+      await chmod(locked, 0o700);
+    }
   });
 });
 

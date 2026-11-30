@@ -2,14 +2,22 @@
 
 <img align="right" width="112" height="112" src="assets/icon.svg" alt="pi-open-codereview icon">
 
-[Open Code Review](https://open-codereview.ai/) (ocr) inside [pi](https://pi.dev): independent, multi-agent
-review of your changes, whole-file scans, delegation to pi's own model, safe
-auto-fixes, a fix-and-re-review loop, in-pi config/rule inspection, the session
-viewer, and GitHub PR / GitLab MR review.
+[![CI](https://github.com/TheAkshitS/pi-open-codereview/actions/workflows/ci.yml/badge.svg)](https://github.com/TheAkshitS/pi-open-codereview/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![node >= 22.19](https://img.shields.io/badge/node-%3E%3D22.19-339933)](package.json)
+![npm: not published yet](https://img.shields.io/badge/npm-not%20published%20yet-lightgrey)
 
-- **No second LLM configuration for delegation.** `ocr_delegate` uses ocr's
-  deterministic pipeline (file discovery, diff/range resolution, rule
-  resolution) and lets the active pi session model do the reviewing.
+[Open Code Review](https://open-codereview.ai/) (ocr) inside [pi](https://pi.dev):
+a separately configured reviewer for your diff, whole-file scans, safe
+auto-fixes, a fix-and-re-review loop, in-pi config/rule inspection, the session
+viewer, and GitHub PR / GitLab MR review — locally, without adopting a PR-time
+review bot.
+
+- **A real second reviewer, when you want one.** `ocr_review` uses the provider
+  and model configured in `ocr`, which can differ from the model that wrote the
+  change. `ocr_delegate` is the opposite trade-off: ocr's deterministic pipeline
+  (file discovery, diff/range resolution, rule resolution) with the active pi
+  model doing the reviewing, no second API key. Only the first is independent.
 - **No shell strings.** Every `ocr`/`git`/`gh` call receives a structured
   argument array; refs, paths and enum flags are validated before use.
 - **No truncated results.** Reviews are captured through `--output <file>` and
@@ -20,33 +28,106 @@ viewer, and GitHub PR / GitLab MR review.
 
 ## Requirements
 
-| Tool          | Version                 | Notes                                        |
-| ------------- | ----------------------- | -------------------------------------------- |
-| node          | >= 26.13.1 (latest LTS) | pinned in `.node-version`                    |
-| `ocr`         | >= 1.14                 | `npm i -g @alibaba-group/open-code-review`   |
-| git           | >= 2.41                 | checked on every workflow that reads history |
-| `gh` / `glab` | optional                | only for `/ocr-pr`                           |
+| Tool          | Version      | Notes                                          |
+| ------------- | ------------ | ---------------------------------------------- |
+| node          | >= 22.19.0   | pi's minimum; `.node-version` pins 26.13.1     |
+| `ocr`         | >= 1.14      | `npm i -g @alibaba-group/open-code-review`     |
+| LLM access    | one provider | `ocr auth login`, or a provider API key in ocr |
+| git           | >= 2.41      | checked on every workflow that reads history   |
+| `gh` / `glab` | optional     | only for `/ocr-pr`                             |
 
 `OCR_BIN` overrides the binary name/path (default `ocr`). `ocr` itself is documented at <https://open-codereview.ai/>.
 
 ## Install
 
 ```bash
-# from GitHub
+# works today — from GitHub
 pi install git:github.com/TheAkshitS/pi-open-codereview
 
-# from a local checkout
+# works today — from a local checkout
 pi install ./pi-open-codereview
 
-# once published to npm
+# only after the first npm publish — not on the registry yet
 pi install npm:pi-open-codereview
 
 # quick, no-install trial
 pi -e ./pi-open-codereview/src/index.ts
 ```
 
+The package is not on the npm registry yet: `npm view pi-open-codereview version`
+returns 404. Use the git or local install above; the npm line starts working once
+the first release is published by hand (see
+[docs/development.md](docs/development.md#releasing)).
+
 pi reads the `pi.extensions` / `pi.skills` manifest in `package.json`; the
-bundled skill is available as `/skill:open-code-review`.
+bundled skill is available as `/skill:open-codereview`.
+
+## Quickstart
+
+You need [pi](https://pi.dev) and the `ocr` binary. The extension offers to
+install `ocr` on first use (`npm i -g @alibaba-group/open-code-review`); it never
+installs without asking. Run the first two lines in a terminal, the rest inside
+pi:
+
+```bash
+pi install git:github.com/TheAkshitS/pi-open-codereview   # terminal
+ocr auth login                                            # terminal; or set a provider key
+/ocr-config test                                          # in pi: confirm the provider works
+/ocr-review --preview                                     # in pi: free, file list only
+/ocr-review                                               # in pi: the actual review
+```
+
+A provider key set outside `ocr auth login` works too, for example
+`/ocr-config set providers.anthropic.api_key "$ANTHROPIC_API_KEY"`.
+
+## Demo
+
+No recording is checked in yet. A short capture — install, then the two review
+commands — is coming; until then the quickstart above is the tour.
+
+## What it costs
+
+- `--preview` (or `preview: true`) makes no LLM call and costs nothing.
+- `ocr_review`, `ocr_scan`, `ocr_loop` and `/ocr-pr` call the provider
+  configured in `ocr`; that provider bills you at its own rates.
+- `ocr_delegate` calls no OCR provider. The review runs on the active pi
+  model and is billed wherever that model is billed.
+- Budget flags (`--timeout`, `--max-tokens`, `--max-tokens-budget`,
+  `--max-tools`) are forwarded to `ocr`; once forwarded, `ocr` enforces them.
+- Fixes are local edits, but each review round in `/ocr-loop` is another
+  provider call. Posting an existing review as PR comments adds no LLM call.
+
+## Privacy
+
+- This extension adds no telemetry, analytics or phone-home of its own.
+- Source code and diffs leave the machine only where a run sends them: to the
+  provider configured in `ocr` for `ocr_*` LLM runs, or to the active pi model
+  for delegate. `--preview` sends no code to a model.
+- `--output <file>` writes review data, including code snippets, to that path;
+  treat the file like the diff it came from.
+- `/ocr-pr --post` sends the formatted review to GitHub or GitLab, and only
+  after the confirmation dialog.
+- Provider settings and credentials are owned by `ocr` (config at
+  `~/.opencodereview/config.json`); `/ocr-config` redacts secrets unless
+  `--reveal` is passed.
+
+## Why not X?
+
+| Alternative                      | What it is                        | How this differs                                                                                                           |
+| -------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| CodeRabbit / Greptile / Qodo     | PR-time review SaaS               | Reviews workspace changes, a range or one commit before you push, with your own provider; PR posting is optional.          |
+| Cursor Bugbot                    | PR review inside Cursor           | Runs inside pi with any model pi supports; no Cursor subscription required.                                                |
+| Asking the same agent to re-read | Manual same-model review          | `ocr_review` can use a separately configured model; delegate is an explicit same-model sanity check, not a second opinion. |
+| `ocr` CLI alone                  | Terminal-first, no pi integration | Adds pi tools and slash commands, the findings navigator, conservative fix/loop, and confirmed PR posting.                 |
+
+## Review independence
+
+| Path                      | Reviewer                               | Independent?                                                          |
+| ------------------------- | -------------------------------------- | --------------------------------------------------------------------- |
+| `ocr_review` / `ocr_scan` | provider and model configured in `ocr` | Yes, when it differs from the model that wrote the change.            |
+| `ocr_delegate`            | the active pi model                    | No. Same-model sanity check: useful before hand-off, not independent. |
+
+`/ocr-pr` reuses the `ocr_review` path, so it inherits the first row.
 
 ## Commands
 
@@ -62,6 +143,9 @@ bundled skill is available as `/skill:open-code-review`.
 | `/ocr-rules`           | Show effective rules or scaffold `.opencodereview/rule.json`.  |
 | `/ocr-viewer`          | Start `ocr viewer` (reusing a running one) and return its URL. |
 | `/ocr-pr`              | Review a PR/MR, optionally post line-level comments.           |
+| `/ocr-setup`           | Read-only doctor: binary, git, auth, config, rules.            |
+| `/ocr-auth`            | Auth status, provider/model lists; prints the login command.   |
+| `/ocr-sessions`        | List saved sessions and resume one.                            |
 
 ### `/ocr` routing
 
@@ -212,8 +296,10 @@ Precedence: `--rule` → `./.opencodereview/rule.json` →
 we do not use `pi.exec`). It has no idle timeout of its own, so the launch is
 tracked: a second `/ocr-viewer` for the same address returns the viewer that is
 already running instead of leaking another one, `--stop` ends it, and quitting pi
-stops the viewers this session started. The command returns the URL, PID and log
-path.
+stops the viewers this session started. `--stop` signals a pid only while it
+still looks like `ocr viewer`, so a recycled pid is left alone. The command
+returns the URL, PID and log path; there is one log per address, overwritten on
+each start.
 
 ### PR / MR
 
@@ -242,8 +328,8 @@ Limitations).
 | `ocr_review`   | Review workspace / range / commit; `preview` for a dry run. |
 | `ocr_delegate` | Deterministic context + review packet for pi's model.       |
 | `ocr_scan`     | Whole-file scan with path scoping.                          |
-| `ocr_fix`      | Apply proposed replacements; report skipped findings.       |
-| `ocr_loop`     | Fix-and-re-review with verification.                        |
+| `ocr_fix`      | Plan proposed replacements; pass `apply: true` to write.    |
+| `ocr_loop`     | Fix-and-re-review; requires `apply: true` (it writes).      |
 | `ocr_viewer`   | Start or stop the WebUI and return the URL.                 |
 | `ocr_config`   | Inspect/change config, test connectivity.                   |
 | `ocr_rules`    | Effective rules / scaffold a rule file.                     |
@@ -251,6 +337,33 @@ Limitations).
 
 All tools return `{ content, details, isError }`; `details` carries structured
 findings, command arrays, session ids and output paths for follow-up turns.
+
+A model-initiated fix never writes on its own: `ocr_fix` returns a plan unless
+called with `apply: true`, and `ocr_loop` refuses to run without it. With a UI,
+the tool also asks for confirmation before writing. Slash commands keep their
+explicit behavior (`/ocr-fix` writes, `--dry-run` plans).
+
+## Machine-readable output and CI
+
+`/ocr-review` and `/ocr-scan` accept `--sarif out.sarif` (SARIF 2.1.0 for
+GitHub code scanning and the VS Code SARIF viewer) and `--save-md out.md` (the
+same severity-ranked report shown in chat). The tools expose the same options as
+`sarif` / `saveMd`. A failed export warns and keeps the review.
+
+The extension itself is a pi surface, so CI reads `ocr` directly. The short
+version:
+
+```yaml
+- run: npm i -g @alibaba-group/open-code-review
+- run: ocr review --from origin/main --format sarif --output review.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: review.sarif
+```
+
+`ocr` exits non-zero on operational failure, not on findings. Gate on severity
+with a small script that parses the JSON and exits `1`; no GitHub App or hosted
+service is involved.
 
 ### Interactive findings navigator
 
@@ -294,6 +407,7 @@ Review and fix/loop scope:
 Scan adds `--path`, `--batch none|by-language|by-directory`, `--no-plan`, `--no-dedup`, `--no-summary`. Fix adds
 `--path`, `--scan`, `--dry-run`, `--include-low-confidence`. Loop adds
 `--max-rounds` (1–5, default 3), `--no-stop-on-clean`, `--mode review|scan`.
+Review and scan also accept `--sarif <file>` and `--save-md <file>`.
 
 ## Behaviour guarantees
 
@@ -302,10 +416,19 @@ Scan adds `--path`, `--batch none|by-language|by-directory`, `--no-plan`, `--no-
 - Missing `ocr` produces an install hint; commands ask before installing.
 - git < 2.41 is refused with the detected version.
 - JSON is always written via `--output` to a temp file, then read; a missing
-  file falls back to stdout.
+  file falls back to stdout. A file the run did not touch is treated as stale,
+  and your existing `--output` file is never deleted up front.
+- Requests use a structured argv array; refs, paths and enum flags are validated.
+- `ocr` outside the supported `>=1.14 <2` range is refused with the detected
+  version instead of failing deep inside a run.
+- Fixes resolve the parent directory with `realpath` and refuse a path that
+  escapes through a symlink; writes use a random `O_EXCL` temp file, keep the
+  original mode, apply bottom-up, and report per-file failures instead of
+  discarding the batch.
 - Findings without a machine-applicable suggestion are never auto-fixed.
 - Config secrets are redacted unless `--reveal` is passed.
-- PR comments are never posted without a confirmation dialog.
+- PR comments are never posted without a confirmation dialog; if GitHub rejects
+  the inline comments, the review is retried once as a body-only comment.
 
 ## Development
 
